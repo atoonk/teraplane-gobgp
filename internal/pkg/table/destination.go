@@ -22,14 +22,50 @@ import (
 	"fmt"
 	"net"
 	"sort"
+	"sync/atomic"
 
 	"github.com/osrg/gobgp/v3/pkg/config/oc"
 	"github.com/osrg/gobgp/v3/pkg/log"
 	"github.com/osrg/gobgp/v3/pkg/packet/bgp"
 )
 
-var SelectionOptions oc.RouteSelectionOptionsConfig
-var UseMultiplePaths oc.UseMultiplePathsConfig
+// Teraplane fork: these were plain package globals, written by every StartBgp and
+// read by every best-path comparison. GoBGP is a one-BgpServer-per-process
+// library, so that is safe upstream -- but Teraplane runs one speaker PER ROUTING
+// TABLE, and a second speaker starting while a first is selecting paths is a
+// data race the detector trips on.
+//
+// Held atomically instead. Note this keeps last-writer-wins semantics: two
+// speakers configured differently would still share one setting. Teraplane gives
+// every per-table speaker the same values (they come from one global config
+// block), so that limitation is not reachable there; a caller that needs
+// genuinely per-server options needs these moved into TableManager instead.
+var (
+	selectionOptionsV atomic.Pointer[oc.RouteSelectionOptionsConfig]
+	useMultiplePathsV atomic.Pointer[oc.UseMultiplePathsConfig]
+)
+
+// SelectionOptions returns the route-selection options in force.
+func SelectionOptions() oc.RouteSelectionOptionsConfig {
+	if v := selectionOptionsV.Load(); v != nil {
+		return *v
+	}
+	return oc.RouteSelectionOptionsConfig{}
+}
+
+// SetSelectionOptions publishes the route-selection options.
+func SetSelectionOptions(c oc.RouteSelectionOptionsConfig) { selectionOptionsV.Store(&c) }
+
+// UseMultiplePaths returns the multipath configuration in force.
+func UseMultiplePaths() oc.UseMultiplePathsConfig {
+	if v := useMultiplePathsV.Load(); v != nil {
+		return *v
+	}
+	return oc.UseMultiplePathsConfig{}
+}
+
+// SetUseMultiplePaths publishes the multipath configuration.
+func SetUseMultiplePaths(c oc.UseMultiplePathsConfig) { useMultiplePathsV.Store(&c) }
 
 type BestPathReason uint8
 
@@ -346,7 +382,7 @@ func (dest *Destination) implicitWithdraw(logger log.Logger, newPath *Path) {
 }
 
 func (dest *Destination) computeKnownBestPath() (*Path, BestPathReason, error) {
-	if SelectionOptions.DisableBestPathSelection {
+	if SelectionOptions().DisableBestPathSelection {
 		return nil, BPR_DISABLED, nil
 	}
 
@@ -565,7 +601,7 @@ func (u *Update) GetChanges(id string, as uint32, peerDown bool) (*Path, *Path, 
 
 	var multi []*Path
 
-	if id == GLOBAL_RIB_NAME && UseMultiplePaths.Enabled {
+	if id == GLOBAL_RIB_NAME && UseMultiplePaths().Enabled {
 		diff := func(lhs, rhs []*Path) bool {
 			if len(lhs) != len(rhs) {
 				return true
@@ -665,7 +701,7 @@ func compareByASPath(path1, path2 *Path) *Path {
 	//
 	// Shortest as-path length is preferred. If both path have same lengths,
 	// we return None.
-	if SelectionOptions.IgnoreAsPathLength {
+	if SelectionOptions().IgnoreAsPathLength {
 		return nil
 	}
 
@@ -740,7 +776,7 @@ func compareByMED(path1, path2 *Path) *Path {
 		return firstAS(path1) != 0 && firstAS(path1) == firstAS(path2)
 	}()
 
-	if SelectionOptions.AlwaysCompareMed || isInternal || isSameAS {
+	if SelectionOptions().AlwaysCompareMed || isInternal || isSameAS {
 		getMed := func(path *Path) uint32 {
 			attribute := path.getPathAttr(bgp.BGP_ATTR_TYPE_MULTI_EXIT_DISC)
 			if attribute == nil {
@@ -800,11 +836,11 @@ func compareByRouterID(path1, path2 *Path) (*Path, error) {
 
 	// If both paths are from eBGP peers, then according to RFC we need
 	// not tie break using router id.
-	if !SelectionOptions.ExternalCompareRouterId && !path1.IsIBGP() && !path2.IsIBGP() {
+	if !SelectionOptions().ExternalCompareRouterId && !path1.IsIBGP() && !path2.IsIBGP() {
 		return nil, nil
 	}
 
-	if !SelectionOptions.ExternalCompareRouterId && path1.IsIBGP() != path2.IsIBGP() {
+	if !SelectionOptions().ExternalCompareRouterId && path1.IsIBGP() != path2.IsIBGP() {
 		return nil, fmt.Errorf("this method does not support comparing ebgp with ibgp path")
 	}
 
@@ -846,7 +882,7 @@ func compareByNeighborAddress(path1, path2 *Path) *Path {
 }
 
 func compareByAge(path1, path2 *Path) *Path {
-	if !path1.IsIBGP() && !path2.IsIBGP() && !SelectionOptions.ExternalCompareRouterId {
+	if !path1.IsIBGP() && !path2.IsIBGP() && !SelectionOptions().ExternalCompareRouterId {
 		age1 := path1.GetTimestamp().UnixNano()
 		age2 := path2.GetTimestamp().UnixNano()
 		if age1 == age2 {

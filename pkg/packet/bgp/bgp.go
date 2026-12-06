@@ -4458,6 +4458,9 @@ type FlowSpecComponent struct {
 }
 
 func (p *FlowSpecComponent) DecodeFromBytes(data []byte, options ...*MarshallingOption) error {
+	if len(data) < 1 {
+		return NewMessageError(BGP_ERROR_UPDATE_MESSAGE_ERROR, BGP_ERROR_SUB_MALFORMED_ATTRIBUTE_LIST, nil, "not all flowspec component bytes available")
+	}
 	p.typ = BGPFlowSpecType(data[0])
 	data = data[1:]
 	p.Items = make([]*FlowSpecComponentItem, 0)
@@ -4468,6 +4471,9 @@ func (p *FlowSpecComponent) DecodeFromBytes(data []byte, options ...*Marshalling
 		op := data[0]
 		end := op & 0x80
 		l := 1 << ((op >> 4) & 0x3) // (min, max) = (1, 8)
+		if len(data) < 1+l {
+			return NewMessageError(BGP_ERROR_UPDATE_MESSAGE_ERROR, BGP_ERROR_SUB_MALFORMED_ATTRIBUTE_LIST, nil, "flowspec component value is shorter than its operator says")
+		}
 		v := make([]byte, 8)
 		copy(v[8-l:], data[1:1+l])
 		i := binary.BigEndian.Uint64(v)
@@ -11501,6 +11507,9 @@ func (p *PathAttributeMpReachNLRI) DecodeFromBytes(data []byte, options ...*Mars
 	if err != nil {
 		return NewMessageError(eCode, BGP_ERROR_SUB_INVALID_NETWORK_FIELD, eData, err.Error())
 	}
+	if len(value) < 1 {
+		return NewMessageError(eCode, eSubCode, eData, "mpreach has no nexthop length")
+	}
 	nexthoplen := int(value[0])
 	if len(value) < 1+nexthoplen {
 		return NewMessageError(eCode, eSubCode, value, "mpreach nexthop length is short")
@@ -14874,6 +14883,13 @@ func (msg *BGPUpdate) DecodeFromBytes(data []byte, options ...*MarshallingOption
 	if len(data) < int(msg.TotalPathAttributeLen) {
 		return NewMessageError(eCode, eSubCode, nil, "path total attribute length exceeds message length")
 	}
+	// RFC 7606 section 4: the Total Path Attribute Length says where the
+	// NLRI field begins, whatever the attributes inside it claim about their
+	// own lengths. The attributes are decoded from their own slice, so one
+	// that runs past the end is an error in that attribute and can no longer
+	// take the NLRI (or the next message's worth of bytes) for its value.
+	nlriData := data[msg.TotalPathAttributeLen:]
+	data = data[:msg.TotalPathAttributeLen]
 	attributes := GetBGPUpdateAttributes(data)
 	o := MarshallingOption{
 		Attributes: attributes,
@@ -14881,15 +14897,14 @@ func (msg *BGPUpdate) DecodeFromBytes(data []byte, options ...*MarshallingOption
 	options = append(options, &o)
 
 	msg.PathAttributes = []PathAttributeInterface{}
-	for pathlen := msg.TotalPathAttributeLen; pathlen > 0; {
+	for len(data) > 0 {
 		var e error
-		if pathlen < 3 {
+		if len(data) < 3 {
 			e = NewMessageErrorWithErrorHandling(
 				eCode, BGP_ERROR_SUB_ATTRIBUTE_LENGTH_ERROR, data, ERROR_HANDLING_TREAT_AS_WITHDRAW, nil, "insufficient data to decode")
 			if e.(*MessageError).Stronger(strongestError) {
 				strongestError = e
 			}
-			data = data[pathlen:]
 			break
 		}
 		p, err := GetPathAttribute(data)
@@ -14909,14 +14924,18 @@ func (msg *BGPUpdate) DecodeFromBytes(data []byte, options ...*MarshallingOption
 				strongestError = e
 			}
 		}
-		pathlen -= uint16(p.Len(options...))
 		if len(data) < p.Len(options...) {
+			// The attribute overruns the Total Path Attribute Length. The
+			// rest of the attributes cannot be found, the NLRI can: the
+			// walk stops here and the prefixes below are what
+			// treat-as-withdraw withdraws. Returning at this point left
+			// it nothing to withdraw, and the peer's earlier route stayed.
 			e = NewMessageErrorWithErrorHandling(
 				eCode, BGP_ERROR_SUB_ATTRIBUTE_LENGTH_ERROR, data, ERROR_HANDLING_TREAT_AS_WITHDRAW, nil, "attribute length is short")
 			if e.(*MessageError).Stronger(strongestError) {
 				strongestError = e
 			}
-			return strongestError
+			break
 		}
 		data = data[p.Len(options...):]
 		if e == nil || e.(*MessageError).ErrorHandling != ERROR_HANDLING_ATTRIBUTE_DISCARD {
@@ -14924,6 +14943,7 @@ func (msg *BGPUpdate) DecodeFromBytes(data []byte, options ...*MarshallingOption
 		}
 	}
 
+	data = nlriData
 	msg.NLRI = make([]*IPAddrPrefix, 0)
 	for restlen := len(data); restlen > 0; {
 		n := &IPAddrPrefix{}
@@ -15225,8 +15245,26 @@ func parseBody(h *BGPHeader, data []byte, options ...*MarshallingOption) (*BGPMe
 	default:
 		return nil, NewMessageError(BGP_ERROR_MESSAGE_HEADER_ERROR, BGP_ERROR_SUB_BAD_MESSAGE_TYPE, nil, "unknown message type")
 	}
-	err := msg.Body.DecodeFromBytes(data, options...)
+	err := decodeBody(msg, data, options...)
 	return msg, err
+}
+
+// decodeBody decodes the body of a message off the wire. The bytes come from
+// a peer (or a BMP station relaying one), and the per-attribute and per-NLRI
+// decoders below index into them in many places; a length they did not check
+// must cost the peer its session, not the process its life. A decoder panic
+// is therefore reported as a malformed message, which resets the session.
+func decodeBody(msg *BGPMessage, data []byte, options ...*MarshallingOption) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if msg.Header.Type == BGP_MSG_UPDATE {
+				err = NewMessageError(BGP_ERROR_UPDATE_MESSAGE_ERROR, BGP_ERROR_SUB_MALFORMED_ATTRIBUTE_LIST, nil, fmt.Sprintf("malformed update message: %v", r))
+			} else {
+				err = NewMessageError(BGP_ERROR_MESSAGE_HEADER_ERROR, BGP_ERROR_SUB_BAD_MESSAGE_LENGTH, nil, fmt.Sprintf("malformed message: %v", r))
+			}
+		}
+	}()
+	return msg.Body.DecodeFromBytes(data, options...)
 }
 
 func ParseBGPMessage(data []byte, options ...*MarshallingOption) (*BGPMessage, error) {

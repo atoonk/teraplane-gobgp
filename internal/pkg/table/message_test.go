@@ -694,3 +694,115 @@ func TestMergeV4Withdraw(t *testing.T) {
 		assert.True(t, len(d) < bgp.BGP_MAX_MESSAGE_LENGTH)
 	}
 }
+
+// paddedPath is a route whose attributes are padded with n communities: the
+// shape of an UPDATE a peer fills to the last byte.
+func paddedPath(t *testing.T, family bgp.RouteFamily, plen uint8, n int, asns []uint32) *Path {
+	t.Helper()
+	comms := make([]uint32, n)
+	for i := range comms {
+		comms[i] = 65003<<16 | uint32(i)
+	}
+	attrs := []bgp.PathAttributeInterface{
+		bgp.NewPathAttributeOrigin(0),
+		bgp.NewPathAttributeAsPath([]bgp.AsPathParamInterface{bgp.NewAs4PathParam(2, asns)}),
+	}
+	var nlri bgp.AddrPrefixInterface
+	if family == bgp.RF_IPv4_UC {
+		nlri = bgp.NewIPAddrPrefix(plen, "44.0.0.0")
+		attrs = append(attrs, bgp.NewPathAttributeNextHop("10.3.0.6"))
+	} else {
+		nlri = bgp.NewIPv6AddrPrefix(plen, "2001:db8::")
+		attrs = append(attrs, bgp.NewPathAttributeMpReachNLRI("2001:db8:3::2", []bgp.AddrPrefixInterface{nlri}))
+	}
+	attrs = append(attrs, bgp.NewPathAttributeCommunities(comms))
+	return NewPath(peerR1(), nlri, false, attrs, time.Now(), false)
+}
+
+// A route is legal on receipt at 4096 bytes and no longer fits once this
+// speaker adds to it. The IPv4 packer computed how many prefixes fit beside
+// the attributes, got a negative number and passed it to make(): the process
+// ended on a well-formed UPDATE from any established peer.
+func TestPackV4AttributesLongerThanAMessage(t *testing.T) {
+	for _, n := range []int{1011, 1012, 1013, 1020, 2000} {
+		p := paddedPath(t, bgp.RF_IPv4_UC, 24, n, []uint32{65003, 64999})
+		msgs := CreateUpdateMsgFromPaths([]*Path{p, p.Clone(true)})
+		for _, m := range msgs {
+			if b, err := m.Serialize(); err == nil && len(b) > bgp.BGP_MAX_MESSAGE_LENGTH {
+				t.Errorf("%d communities: a %d-byte message was produced", n, len(b))
+			}
+		}
+	}
+}
+
+// FitsOneMessage answers from a sum of lengths where it can. It must agree
+// with what the packers and the encoder then do, on both sides of the limit,
+// for every way the size is reached: padding, prefix length, the AS this
+// speaker prepends on a clone, IPv6 in MP_REACH_NLRI, and a peer without
+// four-octet AS numbers, to which the AS path travels twice.
+func TestFitsOneMessageAgreesWithTheEncoder(t *testing.T) {
+	encodes := func(p *Path, twoByteAS bool) bool {
+		msgs := CreateUpdateMsgFromPaths([]*Path{p})
+		if len(msgs) != 1 {
+			t.Fatalf("%d messages for one path", len(msgs))
+		}
+		if twoByteAS {
+			UpdatePathAttrs2ByteAs(msgs[0].Body.(*bgp.BGPUpdate))
+			UpdatePathAggregator2ByteAs(msgs[0].Body.(*bgp.BGPUpdate))
+		}
+		b, err := msgs[0].Serialize()
+		return err == nil && len(b) <= bgp.BGP_MAX_MESSAGE_LENGTH
+	}
+	var fit, unfit int
+	check := func(desc string, p *Path, twoByteAS bool) {
+		want := encodes(p, twoByteAS)
+		if got := FitsOneMessage(p, twoByteAS); got != want {
+			t.Errorf("%s: FitsOneMessage = %v, the encoder says %v", desc, got, want)
+		}
+		if want {
+			fit++
+		} else {
+			unfit++
+		}
+	}
+	for n := 980; n <= 1030; n++ {
+		for _, plen := range []uint8{0, 8, 16, 24, 32} {
+			p := paddedPath(t, bgp.RF_IPv4_UC, plen, n, []uint32{65003, 64999})
+			check(fmt.Sprintf("ipv4 /%d, %d communities", plen, n), p, false)
+			c := p.Clone(false)
+			c.PrependAsn(65001, 1, false)
+			check(fmt.Sprintf("ipv4 /%d, %d communities, prepended", plen, n), c, false)
+			big := paddedPath(t, bgp.RF_IPv4_UC, plen, n, []uint32{4200000003, 4200000004, 64999})
+			check(fmt.Sprintf("ipv4 /%d, %d communities, two-octet peer", plen, n), big, true)
+		}
+		for _, plen := range []uint8{0, 32, 64, 128} {
+			p := paddedPath(t, bgp.RF_IPv6_UC, plen, n, []uint32{65003, 64999})
+			check(fmt.Sprintf("ipv6 /%d, %d communities", plen, n), p, false)
+		}
+	}
+	if fit == 0 || unfit == 0 {
+		t.Fatalf("the sizes tried do not straddle the limit: %d fit, %d do not", fit, unfit)
+	}
+	if !FitsOneMessage(paddedPath(t, bgp.RF_IPv4_UC, 24, 2000, []uint32{65003}).Clone(true), false) {
+		t.Error("a withdrawal carries no attributes and always fits")
+	}
+}
+
+// The check runs once for every route exported to every peer, so the common
+// case must not build anything.
+func BenchmarkFitsOneMessage(b *testing.B) {
+	p := NewPath(peerR1(), bgp.NewIPAddrPrefix(24, "44.0.0.0"), false, []bgp.PathAttributeInterface{
+		bgp.NewPathAttributeOrigin(0),
+		bgp.NewPathAttributeAsPath([]bgp.AsPathParamInterface{bgp.NewAs4PathParam(2, []uint32{65003, 64999, 3356, 174})}),
+		bgp.NewPathAttributeNextHop("10.3.0.6"),
+		bgp.NewPathAttributeCommunities([]uint32{1, 2, 3}),
+	}, time.Now(), false)
+	c := p.Clone(false)
+	c.PrependAsn(65001, 1, false)
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if !FitsOneMessage(c, false) {
+			b.Fatal("does not fit")
+		}
+	}
+}

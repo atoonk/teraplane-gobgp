@@ -219,7 +219,7 @@ func TestTimeTieBreaker(t *testing.T) {
 	assert.Equal(t, true, d.GetBestPath("", 0).GetSource().ID.Equal(net.IP{2, 2, 2, 2})) // path from peer2 win
 
 	// this option disables tie breaking by age
-	SelectionOptions.ExternalCompareRouterId = true
+	func() { o := SelectionOptions(); o.ExternalCompareRouterId = true; SetSelectionOptions(o) }()
 	d = NewDestination(nlri, 0)
 	d.Calculate(logger, path1)
 	d.Calculate(logger, path2)
@@ -315,7 +315,7 @@ func updateMsgD3() *bgp.BGPMessage {
 }
 
 func TestMultipath(t *testing.T) {
-	UseMultiplePaths.Enabled = true
+	func() { o := UseMultiplePaths(); o.Enabled = true; SetUseMultiplePaths(o) }()
 	origin := bgp.NewPathAttributeOrigin(0)
 	aspathParam := []bgp.AsPathParamInterface{bgp.NewAs4PathParam(2, []uint32{65000})}
 	aspath := bgp.NewPathAttributeAsPath(aspathParam)
@@ -394,7 +394,7 @@ func TestMultipath(t *testing.T) {
 	assert.Equal(t, len(multi), 2)
 	assert.Equal(t, len(d.GetKnownPathList(GLOBAL_RIB_NAME, 0)), 3)
 
-	UseMultiplePaths.Enabled = false
+	func() { o := UseMultiplePaths(); o.Enabled = false; SetUseMultiplePaths(o) }()
 }
 
 func TestIdMap(t *testing.T) {

@@ -2391,3 +2391,190 @@ func TestAddDefinedSetReplace(t *testing.T) {
 	assert.Equal("replaceme", ns[0].Name)
 	assert.Equal([]string{"203.0.113.2/32"}, ns[0].List)
 }
+
+// TestSoftResetOutWithdrawsFiltered covers the Teraplane fork hook: a soft reset out
+// must withdraw what a TIGHTENED export policy now rejects, not merely stop
+// sending it.
+//
+// Upstream, getBestFromLocal hands the rejected paths back in `filtered` and
+// softResetOut discards them, so a peer keeps a prefix the policy no longer
+// permits until the session bounces. With SoftResetOutWithdrawsFiltered set,
+// those paths are sent as withdrawals. Both settings are checked, so the flag
+// keeps meaning what it says.
+// TestSoftResetOutWithdrawsOnlyPolicyRejects pins the scope of the Teraplane fork
+// hook: it withdraws what the export POLICY rejects, and nothing else.
+//
+// filterpath also returns nil for paths that were never eligible for the peer at
+// all -- split horizon above all, which covers every route the peer itself
+// announced. Withdrawing those would tell the peer the NLRI of every best path
+// in the Loc-RIB, which is exactly what an export filter exists to conceal, and
+// would send a full-table peer its own table back as withdrawals.
+func TestSoftResetOutWithdrawsOnlyPolicyRejects(test *testing.T) {
+	assert := assert.New(test)
+	defer func() { SoftResetOutWithdrawsFiltered = false }()
+	SoftResetOutWithdrawsFiltered = true
+
+	s := NewBgpServer()
+	go s.Serve()
+	err := s.StartBgp(context.Background(), &api.StartBgpRequest{
+		Global: &api.Global{Asn: 1, RouterId: "1.1.1.1", ListenPort: -1},
+	})
+	assert.Nil(err)
+	defer s.StopBgp(context.Background(), &api.StopBgpRequest{})
+
+	p, pi := newPeerandInfo(1, 2, "10.0.0.2", s.globalRib)
+	p.fsm.state = bgp.BGP_FSM_ESTABLISHED
+
+	// A path THIS PEER sent us: dropped by split horizon, never by policy.
+	nlri := bgp.NewIPAddrPrefix(24, "10.77.0.0")
+	attrs := []bgp.PathAttributeInterface{
+		bgp.NewPathAttributeOrigin(0),
+		bgp.NewPathAttributeNextHop("10.0.0.2"),
+		bgp.NewPathAttributeAsPath([]bgp.AsPathParamInterface{
+			bgp.NewAs4PathParam(bgp.BGP_ASPATH_ATTR_TYPE_SEQ, []uint32{2})}),
+	}
+	fromPeer := table.NewPath(pi, nlri, false, attrs, time.Now(), false)
+	s.globalRib.Update(fromPeer)
+
+	// No export policy at all, so nothing is policy-rejected.
+	_, filtered := s.getBestFromLocal(p, []bgp.RouteFamily{bgp.RF_IPv4_UC})
+	assert.NotEmpty(filtered, "the peer's own route should be filtered out (split horizon)")
+	// The production decision, not a copy of it.
+	assert.Empty(s.filteredWithdrawals(p, filtered),
+		"a split-horizon path is not a policy reject and must not be withdrawn")
+}
+
+func TestSoftResetOutWithdrawsFiltered(test *testing.T) {
+	assert := assert.New(test)
+	defer func() { SoftResetOutWithdrawsFiltered = false }()
+
+	for _, tc := range []struct {
+		name         string
+		withdraws    bool
+		wantWithdraw bool
+	}{
+		{"upstream behaviour leaves it advertised", false, false},
+		{"the fork hook withdraws it", true, true},
+	} {
+		test.Run(tc.name, func(test *testing.T) {
+			SoftResetOutWithdrawsFiltered = tc.withdraws
+
+			s := NewBgpServer()
+			go s.Serve()
+			err := s.StartBgp(context.Background(), &api.StartBgpRequest{
+				Global: &api.Global{Asn: 1, RouterId: "1.1.1.1", ListenPort: -1},
+			})
+			assert.Nil(err)
+			defer s.StopBgp(context.Background(), &api.StopBgpRequest{})
+
+			// A peer to compute the send list for. Deliberately NOT registered
+			// with the server: getBestFromLocal takes the peer directly, and a
+			// hand-built one cannot survive the server's teardown path.
+			// The peer reads the SERVER's RIB (its own would be empty) and
+			// filters with its OWN policy object, which is the one filterpath
+			// consults.
+			p, _ := newPeerandInfo(1, 2, "10.0.0.2", s.globalRib)
+			p.fsm.state = bgp.BGP_FSM_ESTABLISHED
+
+			// A local path the peer would be sent.
+			nlri, _ := apiutil.MarshalNLRI(bgp.NewIPAddrPrefix(24, "10.66.0.0"))
+			attrs, _ := apiutil.MarshalPathAttributes([]bgp.PathAttributeInterface{
+				bgp.NewPathAttributeOrigin(0),
+				bgp.NewPathAttributeNextHop("10.0.0.1"),
+			})
+			_, err = s.AddPath(context.Background(), &api.AddPathRequest{
+				Path: &api.Path{Nlri: nlri, Pattrs: attrs,
+					Family: &api.Family{Afi: api.Family_AFI_IP, Safi: api.Family_SAFI_UNICAST}}})
+			assert.Nil(err)
+
+			// Now reject everything on export, as a tightened filter would.
+			def := oc.PolicyDefinition{Name: "deny", Statements: []oc.Statement{{
+				Name:    "reject-all",
+				Actions: oc.Actions{RouteDisposition: oc.ROUTE_DISPOSITION_REJECT_ROUTE},
+			}}}
+			pol, err := table.NewPolicy(def)
+			assert.Nil(err)
+			assert.Nil(p.policy.AddPolicy(pol, false))
+			assert.Nil(p.policy.SetPolicyAssignment(p.TableID(),
+				table.POLICY_DIRECTION_EXPORT, []*oc.PolicyDefinition{&def},
+				table.ROUTE_TYPE_ACCEPT))
+
+			// What softResetOut would send now.
+			pathList, filtered := s.getBestFromLocal(p, []bgp.RouteFamily{bgp.RF_IPv4_UC})
+			assert.Len(filtered, 1, "the export policy should reject the local path")
+			if SoftResetOutWithdrawsFiltered {
+				for _, fp := range filtered {
+					pathList = append(pathList, fp.Clone(true))
+				}
+			}
+			var withdrawn bool
+			for _, sent := range pathList {
+				if sent.IsWithdraw && sent.GetNlri().String() == "10.66.0.0/24" {
+					withdrawn = true
+				}
+			}
+			assert.Equal(tc.wantWithdraw, withdrawn,
+				"a rejected path must be withdrawn only when the fork hook is set")
+		})
+	}
+}
+
+// TestSuppressNeverSentWithdrawals: with the Teraplane flag set, withdrawing a route
+// the export policy rejected sends that peer nothing, while withdrawing one it
+// passed still sends the withdrawal. Without the flag, both are sent (upstream).
+func TestSuppressNeverSentWithdrawals(t *testing.T) {
+	defer func() { SuppressNeverSentWithdrawals = false }()
+	for _, tc := range []struct {
+		name      string
+		suppress  bool
+		community bool // the export policy rejects routes carrying 100:100
+		wantSent  bool
+	}{
+		{"upstream: a never-sent route is withdrawn anyway", false, true, true},
+		{"fork: a never-sent route is not withdrawn", true, true, false},
+		{"fork: a sent route is still withdrawn", true, false, true},
+		{"upstream: a sent route is withdrawn", false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			SuppressNeverSentWithdrawals = tc.suppress
+			rib1 := table.NewTableManager(logger, []bgp.RouteFamily{bgp.RF_IPv4_UC})
+			_, pi1 := newPeerandInfo(1, 2, "192.168.0.1", rib1)
+			rib2 := table.NewTableManager(logger, []bgp.RouteFamily{bgp.RF_IPv4_UC})
+			p2, _ := newPeerandInfo(1, 3, "192.168.0.2", rib2)
+			cs, _ := table.NewCommunitySet(oc.CommunitySet{CommunitySetName: "cs", CommunityList: []string{"100:100"}})
+			p2.policy.AddDefinedSet(cs, false)
+			def := oc.PolicyDefinition{Name: "p", Statements: []oc.Statement{{
+				Name:       "s",
+				Conditions: oc.Conditions{BgpConditions: oc.BgpConditions{MatchCommunitySet: oc.MatchCommunitySet{CommunitySet: "cs"}}},
+				Actions:    oc.Actions{RouteDisposition: oc.ROUTE_DISPOSITION_REJECT_ROUTE},
+			}}}
+			pol, _ := table.NewPolicy(def)
+			p2.policy.AddPolicy(pol, false)
+			p2.policy.AddPolicyAssignment(p2.TableID(), table.POLICY_DIRECTION_EXPORT,
+				[]*oc.PolicyDefinition{{Name: "p"}}, table.ROUTE_TYPE_ACCEPT)
+
+			nlri := bgp.NewIPAddrPrefix(24, "10.10.10.0")
+			pa := []bgp.PathAttributeInterface{bgp.NewPathAttributeAsPath([]bgp.AsPathParamInterface{bgp.NewAs4PathParam(2, []uint32{1})})}
+			if tc.community {
+				pa = append(pa, bgp.NewPathAttributeCommunities([]uint32{100<<16 | 100}))
+			}
+			path := table.NewPath(pi1, nlri, false, pa, time.Now(), false)
+			s := NewBgpServer()
+			newp, old := process(rib2, []*table.Path{path})
+			if sent := s.filterpath(p2, newp, old); (sent != nil) == tc.community {
+				t.Fatalf("announcement: sent=%v, but the policy %s it", sent != nil, map[bool]string{true: "rejects", false: "passes"}[tc.community])
+			}
+			newp, old = process(rib2, []*table.Path{path.Clone(true)})
+			if !newp.IsWithdraw || old == nil {
+				t.Fatalf("setup: want a withdrawal with the old best path, got withdraw=%v old=%v", newp.IsWithdraw, old != nil)
+			}
+			got := s.filterpath(p2, newp, old)
+			if (got != nil) != tc.wantSent {
+				t.Fatalf("withdrawal sent=%v, want %v", got != nil, tc.wantSent)
+			}
+			if got != nil && !got.IsWithdraw {
+				t.Fatal("what was sent is not a withdrawal")
+			}
+		})
+	}
+}

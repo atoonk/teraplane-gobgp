@@ -17,6 +17,7 @@ package server
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"math/rand"
@@ -440,6 +441,18 @@ func (h *fsmHandler) idle(ctx context.Context) (bgp.FSMState, *fsmStateReason) {
 			if !ok {
 				break
 			}
+			// Teraplane fork: a peer that connects during the idle hold ends
+			// the hold. See idleHoldYieldsToPeer.
+			if h.idleHoldYieldsToPeer() {
+				select {
+				case fsm.connCh <- conn:
+					fsm.lock.Lock()
+					fsm.idleHoldTime = holdtimeIdle
+					fsm.lock.Unlock()
+					return bgp.BGP_FSM_ACTIVE, newfsmStateReason(fsmNewConnection, nil, nil)
+				default:
+				}
+			}
 			conn.Close()
 			fsm.lock.RLock()
 			fsm.logger.Warn("Closed an accepted connection",
@@ -488,6 +501,35 @@ func (h *fsmHandler) idle(ctx context.Context) (bgp.FSMState, *fsmStateReason) {
 			}
 		}
 	}
+}
+
+// idleHoldYieldsToPeer reports whether a connection that arrives during the
+// idle hold is taken (Teraplane fork) instead of closed.
+//
+// The idle hold damps this side's own reconnects. Closing the peer's
+// connection for its whole length locks two speakers that both do it out of
+// phase: each dials one or two seconds after its own five-second hold, finds
+// the other inside its hold, is closed, and starts a new hold of its own.
+// Two Teraplane routers stayed in Idle that way for more than five minutes
+// after one of them restarted.
+//
+// The hold stays in force where it does a job: after this side rejected the
+// peer (a NOTIFICATION sent, an invalid message, an administrative reset),
+// and while the peer is administratively down or shut by its prefix limit.
+func (h *fsmHandler) idleHoldYieldsToPeer() bool {
+	fsm := h.fsm
+	fsm.lock.RLock()
+	defer fsm.lock.RUnlock()
+	if fsm.adminState != adminStateUp {
+		return false
+	}
+	if r := fsm.reason; r != nil {
+		switch r.Type {
+		case fsmNotificationSent, fsmInvalidMsg:
+			return false
+		}
+	}
+	return true
 }
 
 func (h *fsmHandler) connectLoop(ctx context.Context, wg *sync.WaitGroup) {
@@ -554,15 +596,21 @@ func (h *fsmHandler) connectLoop(ctx context.Context, wg *sync.WaitGroup) {
 		}
 
 		if err == nil {
-			d := net.Dialer{
-				LocalAddr: laddr,
-				Timeout:   time.Duration(max(retryInterval-1, minConnectRetryInterval)) * time.Second,
-				Control: func(network, address string, c syscall.RawConn) error {
-					return dialerControl(fsm.logger, network, address, c, ttl, ttlMin, mss, password, bindInterface)
-				},
+			var conn net.Conn
+			// Teraplane fork: dial over the userspace host stack when the hook is set;
+			// otherwise the normal kernel dialer (with TTL/MD5/MSS sockopts).
+			if HostDial != nil {
+				conn, err = HostDial(ctx, net.JoinHostPort(localAddress, strconv.Itoa(localPort)), net.JoinHostPort(addr, strconv.Itoa(port)))
+			} else {
+				d := net.Dialer{
+					LocalAddr: laddr,
+					Timeout:   time.Duration(max(retryInterval-1, minConnectRetryInterval)) * time.Second,
+					Control: func(network, address string, c syscall.RawConn) error {
+						return dialerControl(fsm.logger, network, address, c, ttl, ttlMin, mss, password, bindInterface)
+					},
+				}
+				conn, err = d.DialContext(ctx, "tcp", net.JoinHostPort(addr, strconv.Itoa(port)))
 			}
-
-			conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(addr, strconv.Itoa(port)))
 			select {
 			case <-ctx.Done():
 				fsm.logger.Debug("stop connect loop",
@@ -704,13 +752,16 @@ func setPeerConnTTL(fsm *fsm) error {
 		ttl = int(fsm.pConf.Transport.Config.Ttl)
 	}
 
-	if ttl != 0 {
-		if err := setTCPTTLSockopt(fsm.conn.(*net.TCPConn), ttl); err != nil {
+	// Teraplane fork: TTL/MinTTL are kernel TCP sockopts; skip on a userspace-stack
+	// conn (host stack), which is not a *net.TCPConn.
+	tc, isTCP := fsm.conn.(*net.TCPConn)
+	if ttl != 0 && isTCP {
+		if err := setTCPTTLSockopt(tc, ttl); err != nil {
 			return fmt.Errorf("failed to set TTL %d: %w", ttl, err)
 		}
 	}
-	if ttlMin != 0 {
-		if err := setTCPMinTTLSockopt(fsm.conn.(*net.TCPConn), ttlMin); err != nil {
+	if ttlMin != 0 && isTCP {
+		if err := setTCPMinTTLSockopt(tc, ttlMin); err != nil {
 			return fmt.Errorf("failed to set minimal TTL %d: %w", ttlMin, err)
 		}
 	}
@@ -722,7 +773,11 @@ func setPeerConnMSS(fsm *fsm) error {
 	if mss == 0 {
 		return nil
 	}
-	if err := setTCPMSSSockopt(fsm.conn.(*net.TCPConn), mss); err != nil {
+	tc, isTCP := fsm.conn.(*net.TCPConn) // Teraplane fork: skip on a userspace-stack conn
+	if !isTCP {
+		return nil
+	}
+	if err := setTCPMSSSockopt(tc, mss); err != nil {
 		return fmt.Errorf("failed to set MSS %d: %w", mss, err)
 	}
 	return nil
@@ -914,8 +969,11 @@ func (h *fsmHandler) afiSafiDisable(rf bgp.RouteFamily) string {
 func (h *fsmHandler) handlingError(m *bgp.BGPMessage, e error, useRevisedError bool) bgp.ErrorHandling {
 	// ineffectual assignment to handling (ineffassign)
 	var handling bgp.ErrorHandling
-	if m.Header.Type == bgp.BGP_MSG_UPDATE && useRevisedError {
-		factor := e.(*bgp.MessageError)
+	// m is nil when the body was never decoded (a message type nobody
+	// defined), and e is whatever the decoder returned: neither may be
+	// assumed here, this runs on bytes a peer chose.
+	factor, isMessageError := e.(*bgp.MessageError)
+	if m != nil && m.Header.Type == bgp.BGP_MSG_UPDATE && useRevisedError && isMessageError {
 		handling = factor.ErrorHandling
 		switch handling {
 		case bgp.ERROR_HANDLING_ATTRIBUTE_DISCARD:
@@ -966,6 +1024,34 @@ func (h *fsmHandler) handlingError(m *bgp.BGPMessage, e error, useRevisedError b
 	return handling
 }
 
+// validateHeader applies the checks of RFC 4271 section 6.1 that need
+// nothing but the 19 header bytes, before a body of the claimed length is
+// read. A failure is a Message Header Error: the session is reset.
+//
+//   - The marker is all ones. Anything else means the two ends no longer
+//     agree on where messages begin, and whatever follows is not what the
+//     peer meant.
+//   - No message is longer than 4096 octets (section 4.1; this speaker does
+//     not offer the Extended Message capability of RFC 8654). The length
+//     used to be checked after the body was read and decoded, and the
+//     result of that check was dropped: a 65535-byte UPDATE was accepted
+//     and its route went into the table.
+//   - A KEEPALIVE is the header and nothing else.
+func validateHeader(raw []byte, hd *bgp.BGPHeader) error {
+	for _, b := range raw[:16] {
+		if b != 0xff {
+			return bgp.NewMessageError(bgp.BGP_ERROR_MESSAGE_HEADER_ERROR, bgp.BGP_ERROR_SUB_CONNECTION_NOT_SYNCHRONIZED, nil, "marker is not all ones")
+		}
+	}
+	if hd.Len > bgp.BGP_MAX_MESSAGE_LENGTH || (hd.Type == bgp.BGP_MSG_KEEPALIVE && hd.Len != bgp.BGP_HEADER_LENGTH) {
+		data := make([]byte, 2)
+		binary.BigEndian.PutUint16(data, hd.Len)
+		return bgp.NewMessageError(bgp.BGP_ERROR_MESSAGE_HEADER_ERROR, bgp.BGP_ERROR_SUB_BAD_MESSAGE_LENGTH, data,
+			fmt.Sprintf("bad length %d for message type %d", hd.Len, hd.Type))
+	}
+	return nil
+}
+
 func (h *fsmHandler) recvMessageWithError() (*fsmMsg, error) {
 	sendToStateReasonCh := func(typ fsmStateReasonType, notif *bgp.BGPMessage) {
 		// probably doesn't happen but be cautious
@@ -983,6 +1069,9 @@ func (h *fsmHandler) recvMessageWithError() (*fsmMsg, error) {
 
 	hd := &bgp.BGPHeader{}
 	err = hd.DecodeFromBytes(headerBuf)
+	if err == nil {
+		err = validateHeader(headerBuf, hd)
+	}
 	if err != nil {
 		h.fsm.bgpMessageStateUpdate(0, true)
 		h.fsm.lock.RLock()
@@ -1057,6 +1146,21 @@ func (h *fsmHandler) recvMessageWithError() (*fsmMsg, error) {
 
 		if establishedState {
 			switch m.Header.Type {
+			case bgp.BGP_MSG_OPEN:
+				// RFC 4271 8.2.2, Established, event 19 (BGPOpen): send a
+				// NOTIFICATION with the Finite State Machine Error code and
+				// drop the connection. Passed on as an ordinary message, it
+				// reached the UPDATE handler as something that is not one.
+				err = bgp.NewMessageError(bgp.BGP_ERROR_FSM_ERROR, bgp.BGP_ERROR_SUB_RECEIVE_UNEXPECTED_MESSAGE_IN_ESTABLISHED_STATE, nil, "OPEN received in Established state")
+				h.fsm.lock.RLock()
+				h.fsm.logger.Warn("Session will be reset due to an OPEN message in Established state",
+					log.Fields{
+						"Topic": "Peer",
+						"Key":   h.fsm.pConf.State.NeighborAddress,
+						"State": h.fsm.state.String()})
+				h.fsm.lock.RUnlock()
+				fmsg.MsgData = err
+				return fmsg, err
 			case bgp.BGP_MSG_ROUTE_REFRESH:
 				fmsg.MsgType = fsmMsgRouteRefresh
 			case bgp.BGP_MSG_UPDATE:

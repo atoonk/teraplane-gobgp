@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"reflect"
@@ -64,13 +65,19 @@ type nopTimingHook struct{}
 func (n nopTimingHook) Observe(op FSMOperation, tOp, tWait time.Duration) {}
 
 type tcpListener struct {
+	addr   string // Teraplane fork: the address it was asked to bind (SetListenAddresses)
 	l      *net.TCPListener
+	hostL  net.Listener // Teraplane fork: set instead of l when on the host stack
 	ch     chan struct{}
 	cancel context.CancelFunc
 }
 
 func (l *tcpListener) Close() error {
-	if err := l.l.Close(); err != nil {
+	c := io.Closer(l.l)
+	if l.hostL != nil {
+		c = l.hostL
+	}
+	if err := c.Close(); err != nil {
 		return err
 	}
 	l.cancel()
@@ -78,8 +85,88 @@ func (l *tcpListener) Close() error {
 	return nil
 }
 
+// Teraplane fork: host-stack transport hooks. When set (before StartBgp), GoBGP runs
+// its BGP TCP over a userspace stack (the Teraplane host stack) instead of kernel
+// sockets, so it can peer on a dataplane IP. HostListen returns a listener bound
+// to (address, port); HostDial dials raddr sourced from laddr. Both yield
+// net.Conn (not *net.TCPConn), so the TTL/MD5/MSS sockopts are skipped.
+var (
+	HostListen func(address string, port uint32) (net.Listener, error)
+	HostDial   func(ctx context.Context, laddr, raddr string) (net.Conn, error)
+)
+
+// Teraplane fork: make a soft reset out enforce a TIGHTENED export policy on routes
+// the peer already holds.
+//
+// Upstream, softResetOut re-runs the export policy over the local RIB and sends
+// what passes. What no longer passes is simply dropped from the send list:
+// getBestFromLocal returns it in `filtered` and the caller discards it, and
+// filterpath's withdraw branch cannot help because it only fires when an OLD
+// path is being replaced (here `old` is nil). GoBGP keeps no real adj-rib-out,
+// so nothing else notices either. The peer therefore keeps advertising a prefix
+// the operator has just forbidden, until the session happens to bounce.
+//
+// For a router whose export filters are a safety boundary that is not
+// acceptable: tightening a filter has to take effect on what is already out
+// there. With this set, a soft reset out also sends a WITHDRAW for every best
+// path the current export policy rejects.
+//
+// Scoped to POLICY rejects only (see exportPolicyRejected). The paths filterpath
+// drops for split horizon, AS-path loop, iBGP non-reflection or VRF mismatch are
+// deliberately NOT withdrawn: the peer was never eligible for them, so such a
+// withdrawal carries no routing information while disclosing the NLRI of every
+// best path in the Loc-RIB -- and since split horizon covers everything the peer
+// itself announced, a full-table peer would be sent its own table back at it.
+//
+// Residual withdrawals for prefixes the peer never held are still possible, which
+// is safe -- RFC 4271 requires a peer to ignore a withdrawal for a route it does
+// not hold -- but is volume, so Teraplane only soft-resets peers whose own filter
+// chain actually changed. Default off: upstream behaviour is untouched unless a
+// caller asks for this.
+var SoftResetOutWithdrawsFiltered bool
+
+// SuppressNeverSentWithdrawals (Teraplane fork) stops a withdrawal from going to a
+// peer the withdrawn route was never sent to.
+//
+// The export policy passes every withdrawal (ApplyPolicy returns one
+// unevaluated), so when a best path disappears with nothing to replace it the
+// withdrawal goes to every established peer, whatever that peer's filter says.
+// A transit session dropping a full table then sends each IX peer and route
+// server a WITHDRAW per prefix, one UPDATE each: 200,000 UPDATEs per peer for a
+// 200k table, for routes none of them ever held, carrying the NLRI of every
+// route the filter exists to keep to ourselves.
+//
+// With this set, a withdrawal is sent only when the export policy would have
+// passed the path it withdraws. That answers "was it sent" exactly when every
+// filter change is followed by a soft reset out, which is how Teraplane applies one
+// (and SoftResetOutWithdrawsFiltered withdraws what a tightened filter now
+// rejects). Default off: upstream behaviour is untouched unless a caller asks.
+var SuppressNeverSentWithdrawals bool
+
 // avoid mapped IPv6 address
-func newTCPListener(logger log.Logger, address string, port uint32, bindToDev string, ch chan *net.TCPConn) (*tcpListener, error) {
+func newTCPListener(logger log.Logger, address string, port uint32, bindToDev string, ch chan net.Conn) (*tcpListener, error) {
+	if HostListen != nil {
+		hl, err := HostListen(address, port)
+		if err != nil {
+			return nil, err
+		}
+		closeCh := make(chan struct{})
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			for {
+				conn, err := hl.Accept()
+				if err != nil {
+					close(closeCh)
+					return
+				}
+				select {
+				case ch <- conn:
+				case <-ctx.Done():
+				}
+			}
+		}()
+		return &tcpListener{hostL: hl, ch: closeCh, cancel: cancel}, nil
+	}
 	proto := "tcp4"
 	family := syscall.AF_INET
 	if ip := net.ParseIP(address); ip == nil {
@@ -192,7 +279,7 @@ func TimingHookOption(hook FSMTimingHook) ServerOption {
 type BgpServer struct {
 	apiServer    *server
 	bgpConfig    oc.Bgp
-	acceptCh     chan *net.TCPConn
+	acceptCh     chan net.Conn
 	incomings    []*channels.InfiniteChannel
 	mgmtCh       chan *mgmtOp
 	policy       *table.RoutingPolicy
@@ -279,6 +366,13 @@ func (s *BgpServer) listListeners(addr string) []*net.TCPListener {
 	list := make([]*net.TCPListener, 0, len(s.listeners))
 	rhs := net.ParseIP(addr).To4() != nil
 	for _, l := range s.listeners {
+		// Teraplane fork: a host-stack listener has l.l == nil (the listener lives in
+		// l.hostL). It supports no TCP-MD5 sockopt, and every caller uses the
+		// returned list solely to set/clear MD5, so skip it (a nil *net.TCPListener
+		// would panic in setTCPMD5SigSockopt / Addr).
+		if l.l == nil {
+			continue
+		}
 		host, _, _ := net.SplitHostPort(l.l.Addr().String())
 		lhs := net.ParseIP(host).To4() != nil
 		if lhs == rhs {
@@ -324,7 +418,7 @@ func (s *BgpServer) mgmtOperation(f func() error, checkActive bool) (err error) 
 	return
 }
 
-func (s *BgpServer) passConnToPeer(conn *net.TCPConn) {
+func (s *BgpServer) passConnToPeer(conn net.Conn) {
 	host, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
 	ipaddr, _ := net.ResolveIPAddr("ip", host)
 	remoteAddr := ipaddr.String()
@@ -528,7 +622,7 @@ func (s *BgpServer) Serve() {
 			// NOTE: it would be useful to use kernel metrics such as SO_TIMESTAMPING to record time we got
 			// first SYN packet in TCP connection. For now we skip tWait for accept events, message/mgmt op
 			// delays should be enough to analyze FSM loop.
-			conn := value.Interface().(*net.TCPConn)
+			conn := value.Interface().(net.Conn)
 			s.passConnToPeer(conn)
 			s.timingHook.Observe(FSMAccept, time.Since(tStart), 0)
 		case 2:
@@ -830,17 +924,102 @@ func (s *BgpServer) filterpath(peer *peer, path, old *table.Path) *table.Path {
 		return nil
 	}
 	options.Validate = s.roaTable.Validate
+	if SuppressNeverSentWithdrawals && path.IsWithdraw && old != nil &&
+		peer.policy.ApplyPolicy(peer.TableID(), table.POLICY_DIRECTION_EXPORT, old, options) == nil {
+		// The route going away is one the export policy never let out to this
+		// peer, so there is nothing to withdraw. See SuppressNeverSentWithdrawals.
+		return nil
+	}
 	path = peer.policy.ApplyPolicy(peer.TableID(), table.POLICY_DIRECTION_EXPORT, path, options)
+	// The path is now what this peer would be sent, bar the encoding. If that
+	// does not fit in one UPDATE it cannot be sent at all: it is filtered here,
+	// like a policy reject, so that the peer is withdrawn whatever it was told
+	// before and no listing claims the route was advertised.
+	path = s.postFilterpath(peer, path)
+	if path != nil && !s.fitsOneMessage(peer, path) {
+		path = nil
+	}
 	// When 'path' is filtered (path == nil), check 'old' has been sent to this peer.
 	// If it has, send withdrawal to the peer.
 	if path == nil && old != nil {
 		o := peer.policy.ApplyPolicy(peer.TableID(), table.POLICY_DIRECTION_EXPORT, old, options)
 		if o != nil {
-			path = old.Clone(true)
+			path = s.postFilterpath(peer, old.Clone(true))
 		}
 	}
 
-	return s.postFilterpath(peer, path)
+	return path
+}
+
+// fitsOneMessage reports whether path, already rewritten for peer, can be
+// encoded in one UPDATE (see table.FitsOneMessage), and says so in the log
+// when it cannot: the operator otherwise sees a route in the RIB that one
+// neighbor never receives, with nothing to explain it.
+func (s *BgpServer) fitsOneMessage(peer *peer, path *table.Path) bool {
+	if encodable(peer, path) {
+		return true
+	}
+	peer.fsm.lock.RLock()
+	s.logger.Warn("route not advertised: its attributes do not fit in one UPDATE message for this peer",
+		log.Fields{
+			"Topic":  "Peer",
+			"Key":    peer.fsm.pConf.State.NeighborAddress,
+			"Prefix": path.GetNlri().String(),
+			"Limit":  bgp.BGP_MAX_MESSAGE_LENGTH})
+	peer.fsm.lock.RUnlock()
+	return false
+}
+
+// encodable is fitsOneMessage without the log line.
+func encodable(peer *peer, path *table.Path) bool {
+	peer.fsm.lock.RLock()
+	options := peer.fsm.marshallingOptions
+	twoByteAS := peer.fsm.twoByteAsTrans
+	peer.fsm.lock.RUnlock()
+	return table.FitsOneMessage(path, twoByteAS, options)
+}
+
+// filteredWithdrawals turns the paths filterpath dropped into the withdrawals a
+// soft reset out should send: the export policy's rejects, and only those.
+func (s *BgpServer) filteredWithdrawals(peer *peer, filtered []*table.Path) []*table.Path {
+	var out []*table.Path
+	for _, p := range filtered {
+		if !s.exportPolicyRejected(peer, p) {
+			continue
+		}
+		out = append(out, p.Clone(true))
+	}
+	return out
+}
+
+// exportPolicyRejected reports whether the export POLICY is what rejected this
+// path for this peer, as opposed to the path never having been eligible for the
+// peer at all.
+//
+// filterpath drops a path for two quite different reasons and returns nil for
+// both. One is the export policy. The other is everything prePolicyFilterpath
+// handles: split horizon (routes this very peer sent us), AS-path loop, iBGP
+// non-reflection, VRF and RTC mismatch. Only the first kind belongs in a
+// soft-reset withdrawal set; see SoftResetOutWithdrawsFiltered for why.
+//
+// Re-running prePolicyFilterpath is safe: UpdatePathAttrs clones before it
+// edits, so the caller's path is not disturbed.
+func (s *BgpServer) exportPolicyRejected(peer *peer, path *table.Path) bool {
+	p, options, stop := s.prePolicyFilterpath(peer, path, nil)
+	if stop || p == nil {
+		return false
+	}
+	options.Validate = s.roaTable.Validate
+	p = peer.policy.ApplyPolicy(peer.TableID(), table.POLICY_DIRECTION_EXPORT, p, options)
+	if p == nil {
+		return true
+	}
+	// A path too long to encode for this peer is filtered at the same point as
+	// a policy reject (see filterpath), and for a soft reset it is the same
+	// case: a policy change can be what made it too long, and the peer still
+	// holds the shorter version.
+	p = s.postFilterpath(peer, p)
+	return p != nil && !encodable(peer, p)
 }
 
 func clonePathList(pathList []*table.Path) []*table.Path {
@@ -871,7 +1050,7 @@ func (s *BgpServer) setPathVrfIdMap(paths []*table.Path, m map[uint32]bool) {
 // Note: the destination would be the same for all the paths passed here
 // The wather (only zapi) needs a unique list of vrf IDs
 func (s *BgpServer) notifyBestWatcher(best []*table.Path, multipath [][]*table.Path) {
-	if table.SelectionOptions.DisableBestPathSelection {
+	if table.SelectionOptions().DisableBestPathSelection {
 		// Note: If best path selection disabled, no best path to notify.
 		return
 	}
@@ -879,12 +1058,12 @@ func (s *BgpServer) notifyBestWatcher(best []*table.Path, multipath [][]*table.P
 	clonedM := make([][]*table.Path, len(multipath))
 	for i, pathList := range multipath {
 		clonedM[i] = clonePathList(pathList)
-		if table.UseMultiplePaths.Enabled {
+		if table.UseMultiplePaths().Enabled {
 			s.setPathVrfIdMap(clonedM[i], m)
 		}
 	}
 	clonedB := clonePathList(best)
-	if !table.UseMultiplePaths.Enabled {
+	if !table.UseMultiplePaths().Enabled {
 		s.setPathVrfIdMap(clonedB, m)
 	}
 	w := &watchEventBestPath{PathList: clonedB, MultiPathList: clonedM}
@@ -1164,7 +1343,10 @@ func (s *BgpServer) sendSecondaryRoutes(peer *peer, newPath *table.Path, dsts []
 		options.Validate = s.roaTable.Validate
 		path = peer.policy.ApplyPolicy(peer.TableID(), table.POLICY_DIRECTION_EXPORT, path, options)
 		if path != nil {
-			return s.postFilterpath(peer, path)
+			if path = s.postFilterpath(peer, path); path != nil && !s.fitsOneMessage(peer, path) {
+				return nil
+			}
+			return path
 		}
 		return nil
 	}
@@ -1384,7 +1566,7 @@ func dstsToPaths(id string, as uint32, dsts []*table.Update) ([]*table.Path, []*
 }
 
 func (s *BgpServer) propagateUpdateToNeighbors(rib *table.TableManager, source *peer, newPath *table.Path, dsts []*table.Update, needOld bool) {
-	if table.SelectionOptions.DisableBestPathSelection {
+	if table.SelectionOptions().DisableBestPathSelection {
 		return
 	}
 	var gBestList, gOldList, bestList, oldList []*table.Path
@@ -1825,6 +2007,12 @@ func (s *BgpServer) handleFSMMessage(peer *peer, e *fsmMsg) {
 			beforeUptime := e.timestamp.Unix() < peer.fsm.pConf.Timers.State.Uptime
 			peer.fsm.lock.RUnlock()
 			if notEstablished || beforeUptime {
+				return
+			}
+			if _, isUpdate := m.Body.(*bgp.BGPUpdate); !isUpdate {
+				// Only an UPDATE has anything for the tables. The receive
+				// loop sends nothing else here; a message that slips past it
+				// is ignored rather than asserted to be an UPDATE.
 				return
 			}
 			pathList, eor, notification := peer.handleUpdate(e)
@@ -2447,12 +2635,13 @@ func (s *BgpServer) StartBgp(ctx context.Context, r *api.StartBgpRequest) error 
 		}
 
 		if c.Config.Port > 0 {
-			acceptCh := make(chan *net.TCPConn, 32)
+			acceptCh := make(chan net.Conn, 32)
 			for _, addr := range c.Config.LocalAddressList {
 				l, err := newTCPListener(s.logger, addr, uint32(c.Config.Port), g.BindToDevice, acceptCh)
 				if err != nil {
 					return err
 				}
+				l.addr = addr
 				s.listeners = append(s.listeners, l)
 			}
 			s.acceptCh = acceptCh
@@ -2467,9 +2656,67 @@ func (s *BgpServer) StartBgp(ctx context.Context, r *api.StartBgpRequest) error 
 		}
 		s.bgpConfig.Global = *c
 		// update route selection options
-		table.SelectionOptions = c.RouteSelectionOptions.Config
-		table.UseMultiplePaths = c.UseMultiplePaths.Config
+		table.SetSelectionOptions(c.RouteSelectionOptions.Config)
+		table.SetUseMultiplePaths(c.UseMultiplePaths.Config)
 		return nil
+	}, false)
+}
+
+// SetListenAddresses (Teraplane fork) changes the addresses a running server accepts
+// connections on, without touching established sessions.
+//
+// Upstream binds its listeners once, in StartBgp, and has no way to change
+// them short of StopBgp. A router whose BGP sources follow its interface
+// addresses then listens, for the life of the process, on exactly the
+// addresses it had at boot: a neighbor added later on a new subnet is never
+// accepted (the session comes up only if this side happens to dial), and a
+// removed one is accepted still. Listeners for addresses no longer wanted are
+// closed; new ones feed the same accept channel as the rest.
+func (s *BgpServer) SetListenAddresses(ctx context.Context, addrs []string) error {
+	return s.mgmtOperation(func() error {
+		port := s.bgpConfig.Global.Config.Port
+		if port <= 0 || s.acceptCh == nil {
+			return fmt.Errorf("bgp is not listening")
+		}
+		want := make(map[string]bool, len(addrs))
+		for _, a := range addrs {
+			want[a] = true
+		}
+		var errs []error
+		kept := make([]*tcpListener, 0, len(addrs))
+		have := map[string]bool{}
+		for _, l := range s.listeners {
+			if want[l.addr] && !have[l.addr] {
+				kept = append(kept, l)
+				have[l.addr] = true
+				continue
+			}
+			if err := l.Close(); err != nil {
+				errs = append(errs, fmt.Errorf("close listener %s: %w", l.addr, err))
+			}
+		}
+		for _, a := range addrs {
+			if have[a] {
+				continue
+			}
+			// No bind-to-device: StartBgp does not keep it, and Teraplane listens on its
+			// host stack (HostListen), which has none.
+			l, err := newTCPListener(s.logger, a, uint32(port), "", s.acceptCh)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("listen %s: %w", a, err))
+				continue
+			}
+			l.addr = a
+			kept = append(kept, l)
+			have[a] = true
+		}
+		s.listeners = kept
+		bound := make([]string, 0, len(kept))
+		for _, l := range kept {
+			bound = append(bound, l.addr)
+		}
+		s.bgpConfig.Global.Config.LocalAddressList = bound
+		return errors.Join(errs...)
 	}, false)
 }
 
@@ -2662,7 +2909,14 @@ func (s *BgpServer) softResetOut(addr string, family bgp.RouteFamily, deferral b
 			}
 		}
 
-		pathList, _ := s.getBestFromLocal(peer, families)
+		pathList, filtered := s.getBestFromLocal(peer, families)
+		if SoftResetOutWithdrawsFiltered && !deferral {
+			// Everything the export POLICY now rejects, withdrawn -- and only
+			// that. Skipped during graceful-restart deferral, where withdrawals
+			// are stripped below anyway and the point of the deferral is not to
+			// disturb the peer's table.
+			pathList = append(pathList, s.filteredWithdrawals(peer, filtered)...)
+		}
 		if len(pathList) > 0 {
 			if deferral {
 				pathList = func() []*table.Path {
@@ -2900,7 +3154,7 @@ func (s *BgpServer) ListPath(ctx context.Context, r *api.ListPathRequest, fn fun
 			knownPathList := dst.GetAllKnownPathList()
 			for i, path := range knownPathList {
 				p := toPathApi(path, getValidation(v, path), r.EnableOnlyBinary, r.EnableNlriBinary, r.EnableAttributeBinary)
-				if !table.SelectionOptions.DisableBestPathSelection {
+				if !table.SelectionOptions().DisableBestPathSelection {
 					if i == 0 {
 						switch r.TableType {
 						case api.TableType_LOCAL, api.TableType_GLOBAL:

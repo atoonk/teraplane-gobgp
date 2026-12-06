@@ -59,6 +59,19 @@ func ProcessMessage(m *bgp.BGPMessage, peerInfo *PeerInfo, timestamp time.Time) 
 			l := make([]bgp.AddrPrefixInterface, 0, len(a.Value))
 			l = append(l, a.Value...)
 			dels = append(dels, l...)
+		case *bgp.PathAttributeUnknown:
+			// RFC 4271 section 5: an optional transitive attribute this
+			// speaker does not recognize is passed along with the Partial
+			// bit set, so the routers beyond know that at least one hop
+			// carried it without understanding it. The bit goes on a copy
+			// made here, where the path is accepted: the decoded message
+			// stays as the peer sent it for BMP and MRT. Non-transitive
+			// ones keep their flags and are dropped on export.
+			const passedOn = bgp.BGP_ATTR_FLAG_OPTIONAL | bgp.BGP_ATTR_FLAG_TRANSITIVE
+			if a.Flags&passedOn == passedOn && a.Flags&bgp.BGP_ATTR_FLAG_PARTIAL == 0 {
+				attr = bgp.NewPathAttributeUnknown(a.Flags|bgp.BGP_ATTR_FLAG_PARTIAL, a.Type, a.Value)
+			}
+			attrs = append(attrs, attr)
 		default:
 			// update msg may not contain next_hop (type:3) in attr
 			// due to it uses MpReachNLRI and it also has empty update.NLRI
@@ -306,7 +319,7 @@ func (manager *TableManager) getDestinationCount(rfList []bgp.RouteFamily) int {
 }
 
 func (manager *TableManager) GetBestPathList(id string, as uint32, rfList []bgp.RouteFamily) []*Path {
-	if SelectionOptions.DisableBestPathSelection {
+	if SelectionOptions().DisableBestPathSelection {
 		// Note: If best path selection disabled, there is no best path.
 		return nil
 	}
@@ -318,7 +331,7 @@ func (manager *TableManager) GetBestPathList(id string, as uint32, rfList []bgp.
 }
 
 func (manager *TableManager) GetBestMultiPathList(id string, rfList []bgp.RouteFamily) [][]*Path {
-	if !UseMultiplePaths.Enabled || SelectionOptions.DisableBestPathSelection {
+	if !UseMultiplePaths().Enabled || SelectionOptions().DisableBestPathSelection {
 		// Note: If multi path not enabled or best path selection disabled,
 		// there is no best multi path.
 		return nil

@@ -321,6 +321,75 @@ func createMPReachMessage(path *Path) *bgp.BGPMessage {
 	return bgp.NewBGPUpdateMessage(nil, attrs, nil)
 }
 
+// singlePathMessage is the UPDATE that announces path alone: what the packers
+// emit for it when no other path shares its attributes.
+func singlePathMessage(path *Path) *bgp.BGPMessage {
+	if path.GetRouteFamily() != bgp.RF_IPv4_UC || path.GetNexthop().To4() == nil {
+		return createMPReachMessage(path)
+	}
+	oattrs := path.GetPathAttrs()
+	attrs := make([]bgp.PathAttributeInterface, 0, len(oattrs)+1)
+	for _, a := range oattrs {
+		if a.GetType() != bgp.BGP_ATTR_TYPE_MP_REACH_NLRI {
+			attrs = append(attrs, a)
+		}
+	}
+	if path.getPathAttr(bgp.BGP_ATTR_TYPE_NEXT_HOP) == nil {
+		attrs = append(attrs, bgp.NewPathAttributeNextHop(path.GetNexthop().String()))
+	}
+	return bgp.NewBGPUpdateMessage(nil, attrs, []*bgp.IPAddrPrefix{path.GetNlri().(*bgp.IPAddrPrefix)})
+}
+
+// mpReachAllowance bounds what the rebuilt MP_REACH_NLRI adds around the one
+// prefix it carries: attribute header, AFI/SAFI, the longest next hop (two
+// VPN-IPv6 addresses), the reserved byte, a path identifier.
+const mpReachAllowance = 96
+
+// FitsOneMessage reports whether path can be announced in one UPDATE of at
+// most BGP_MAX_MESSAGE_LENGTH bytes, as it would be sent to a peer with these
+// marshalling options (twoByteAS: the peer has no four-octet AS capability, so
+// the AS path may travel twice, as AS_PATH and AS4_PATH).
+//
+// A route can be legal on receipt and too long on the way out: the attributes
+// a peer sent may fill the message exactly, and this speaker then prepends its
+// AS, or adds LOCAL_PREF toward an internal peer. BGP has no way to split one
+// route's attributes over two messages, so such a route cannot be told to that
+// peer at all, and the caller must treat it as not exportable (and withdraw
+// what the peer was told before).
+//
+// Nearly every path is far from the limit, so the answer comes from a sum of
+// attribute lengths over the path's clone chain, without building anything.
+// The sum counts overridden and deleted attributes too, so it only errs high;
+// a path it cannot clear is serialized once to get the exact answer.
+func FitsOneMessage(path *Path, twoByteAS bool, options ...*bgp.MarshallingOption) bool {
+	if path == nil || path.IsWithdraw || path.IsEOR() {
+		return true
+	}
+	n := bgp.BGP_HEADER_LENGTH + 4 + mpReachAllowance + path.GetNlri().Len(options...)
+	for p := path; p != nil; p = p.parent {
+		for _, a := range p.pathAttrs {
+			switch a.GetType() {
+			case bgp.BGP_ATTR_TYPE_MP_REACH_NLRI:
+				// Rebuilt with this path's prefix only; the allowance covers it.
+			case bgp.BGP_ATTR_TYPE_AS_PATH, bgp.BGP_ATTR_TYPE_AGGREGATOR:
+				n += 2 * a.Len(options...)
+			default:
+				n += a.Len(options...)
+			}
+		}
+	}
+	if n <= bgp.BGP_MAX_MESSAGE_LENGTH {
+		return true
+	}
+	msg := singlePathMessage(path)
+	if twoByteAS {
+		UpdatePathAttrs2ByteAs(msg.Body.(*bgp.BGPUpdate))
+		UpdatePathAggregator2ByteAs(msg.Body.(*bgp.BGPUpdate))
+	}
+	_, err := msg.Serialize(options...)
+	return err == nil
+}
+
 func (p *packerMP) pack(options ...*bgp.MarshallingOption) []*bgp.BGPMessage {
 	msgs := make([]*bgp.BGPMessage, 0, p.packer.total)
 
@@ -424,6 +493,15 @@ func (p *packerV4) pack(options ...*bgp.MarshallingOption) []*bgp.BGPMessage {
 
 	loop := func(attrsLen int, paths []*Path, cb func([]*bgp.IPAddrPrefix)) {
 		max := maxNLRIs(attrsLen)
+		if max < 1 {
+			// The attributes alone fill the message (max == 0) or overflow it
+			// (max < 0). The server's export filter keeps such a path away from
+			// the peer (FitsOneMessage), so this is a second line: one prefix a
+			// message, and a message that is still too long fails to serialize
+			// and is dropped by the sender. A negative max used to reach
+			// make() and end the process.
+			max = 1
+		}
 		var nlris []*bgp.IPAddrPrefix
 		for {
 			nlris, paths = split(max, paths)

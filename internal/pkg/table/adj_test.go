@@ -16,6 +16,7 @@
 package table
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -161,4 +162,94 @@ func TestLLGRStale(t *testing.T) {
 	assert.Equal(t, adj.Count([]bgp.RouteFamily{family}), 2)
 	assert.Equal(t, adj.Accepted([]bgp.RouteFamily{family}), 1)
 	assert.Equal(t, 2, len(adj.table[family].destinations))
+}
+
+// walkCount is what Count used to compute: every path of every destination.
+func walkCount(adj *AdjRib, families []bgp.RouteFamily) int {
+	n := 0
+	adj.walk(families, func(d *Destination) bool {
+		n += len(d.knownPathList)
+		return false
+	})
+	return n
+}
+
+// TestCountIsRunningTotal drives every writer of an AdjRib and checks after
+// each step that Count, now a running total, equals a walk of the table.
+func TestCountIsRunningTotal(t *testing.T) {
+	pi := &PeerInfo{}
+	attrs := []bgp.PathAttributeInterface{bgp.NewPathAttributeOrigin(0)}
+	mk := func(i int, id uint32, rejected bool) *Path {
+		nlri := bgp.NewIPAddrPrefix(24, fmt.Sprintf("20.%d.%d.0", i/256, i%256))
+		nlri.SetPathIdentifier(id)
+		p := NewPath(pi, nlri, false, attrs, time.Now(), false)
+		p.SetRejected(rejected)
+		return p
+	}
+	v6 := bgp.NewIPv6AddrPrefix(64, "2001:db8::")
+	p6 := NewPath(pi, v6, false, attrs, time.Now(), false)
+
+	families := []bgp.RouteFamily{bgp.RF_IPv4_UC, bgp.RF_IPv6_UC}
+	v4 := []bgp.RouteFamily{bgp.RF_IPv4_UC}
+	adj := NewAdjRib(logger, families)
+	check := func(step string, want4 int) {
+		t.Helper()
+		assert.Equal(t, want4, adj.Count(v4), step)
+		assert.Equal(t, walkCount(adj, v4), adj.Count(v4), step)
+		assert.Equal(t, walkCount(adj, families), adj.Count(families), step)
+	}
+
+	const n = 1000
+	add := make([]*Path, 0, n)
+	for i := 0; i < n; i++ {
+		add = append(add, mk(i, 0, i%7 == 0))
+	}
+	adj.Update(add)
+	adj.Update([]*Path{p6})
+	check("add", n)
+
+	// The same prefixes again replace, they do not add.
+	again := make([]*Path, 0, n)
+	for i := 0; i < n; i++ {
+		again = append(again, mk(i, 0, i%5 == 0))
+	}
+	adj.Update(again)
+	check("replace", n)
+
+	// A second path identifier on a known prefix is one more path.
+	adj.Update([]*Path{mk(1, 9, false), mk(2, 9, true)})
+	check("add-path", n+2)
+
+	// Withdraw 100 known paths, one of them twice, and one never announced.
+	wd := make([]*Path, 0, 102)
+	for i := 100; i < 200; i++ {
+		wd = append(wd, mk(i, 0, false).Clone(true))
+	}
+	wd = append(wd, mk(100, 0, false).Clone(true), mk(5000, 0, false).Clone(true))
+	adj.Update(wd)
+	check("withdraw", n+2-100)
+
+	// Stale marking rewrites paths in place; refreshing 300 and dropping the
+	// rest leaves the 300 refreshed.
+	adj.StaleAll(v4)
+	check("stale", n+2-100)
+	fresh := make([]*Path, 0, 300)
+	for i := 300; i < 600; i++ {
+		fresh = append(fresh, mk(i, 0, false))
+	}
+	adj.Update(fresh)
+	adj.DropStale(v4)
+	check("drop-stale", 300)
+
+	adj.MarkLLGRStaleOrDrop(v4)
+	check("llgr", 300)
+
+	assert.Equal(t, 300, len(adj.Drop(v4)))
+	check("drop", 0)
+	assert.Equal(t, 1, adj.Count(families)) // the IPv6 family was not dropped
+
+	out := NewAdjRib(logger, families)
+	out.UpdateAdjRibOut([]*Path{mk(1, 0, false), mk(2, 0, false), nil, p6})
+	assert.Equal(t, 2, out.Count(v4))
+	assert.Equal(t, walkCount(out, families), out.Count(families))
 }

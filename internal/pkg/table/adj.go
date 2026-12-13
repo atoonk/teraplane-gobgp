@@ -24,8 +24,13 @@ import (
 
 type AdjRib struct {
 	accepted map[bgp.RouteFamily]int
-	table    map[bgp.RouteFamily]*Table
-	logger   log.Logger
+	// paths is the number of paths held per family, kept in step by every
+	// writer so Count is a map read. Count used to walk the family's whole
+	// table, and the prefix-limit check calls it after every UPDATE: with a
+	// limit configured, receiving a table cost the square of its size.
+	paths  map[bgp.RouteFamily]int
+	table  map[bgp.RouteFamily]*Table
+	logger log.Logger
 }
 
 func NewAdjRib(logger log.Logger, rfList []bgp.RouteFamily) *AdjRib {
@@ -36,6 +41,7 @@ func NewAdjRib(logger log.Logger, rfList []bgp.RouteFamily) *AdjRib {
 	return &AdjRib{
 		table:    m,
 		accepted: make(map[bgp.RouteFamily]int),
+		paths:    make(map[bgp.RouteFamily]int),
 		logger:   logger,
 	}
 }
@@ -63,6 +69,7 @@ func (adj *AdjRib) Update(pathList []*Path) {
 		if path.IsWithdraw {
 			if idx != -1 {
 				d.knownPathList = append(d.knownPathList[:idx], d.knownPathList[idx+1:]...)
+				adj.paths[rf]--
 				if len(d.knownPathList) == 0 {
 					t.deleteDest(d)
 				}
@@ -84,6 +91,7 @@ func (adj *AdjRib) Update(pathList []*Path) {
 				d.knownPathList[idx] = path
 			} else {
 				d.knownPathList = append(d.knownPathList, path)
+				adj.paths[rf]++
 				if !path.IsRejected() {
 					adj.accepted[rf]++
 				}
@@ -104,9 +112,11 @@ func (adj *AdjRib) UpdateAdjRibOut(pathList []*Path) {
 		if path == nil || path.IsEOR() {
 			continue
 		}
-		t := adj.table[path.GetRouteFamily()]
+		rf := path.GetRouteFamily()
+		t := adj.table[rf]
 		d := t.getOrCreateDest(path.GetNlri(), 0)
 		d.knownPathList = append(d.knownPathList, path)
+		adj.paths[rf]++
 	}
 }
 
@@ -138,10 +148,9 @@ func (adj *AdjRib) PathList(rfList []bgp.RouteFamily, accepted bool) []*Path {
 
 func (adj *AdjRib) Count(rfList []bgp.RouteFamily) int {
 	count := 0
-	adj.walk(rfList, func(d *Destination) bool {
-		count += len(d.knownPathList)
-		return false
-	})
+	for _, rf := range rfList {
+		count += adj.paths[rf]
+	}
 	return count
 }
 
@@ -168,6 +177,7 @@ func (adj *AdjRib) Drop(rfList []bgp.RouteFamily) []*Path {
 	for _, rf := range rfList {
 		adj.table[rf] = NewTable(adj.logger, rf)
 		adj.accepted[rf] = 0
+		adj.paths[rf] = 0
 	}
 	return l
 }

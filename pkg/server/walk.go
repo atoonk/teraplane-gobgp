@@ -35,40 +35,61 @@ type PathView struct {
 // attribute, which a consumer in the same process only decodes again. With a
 // full table that is tens of gigabytes of garbage per read.
 //
-// fn runs on the speaker's own goroutine, with the table held still: it must
-// not call back into the server and must not keep nlri or the paths slice
-// (the slice is reused for the next destination). No UPDATE is processed
-// until the walk returns, as none is while ListPath copies the table.
+// The speaker is held only while the walk notes which paths each destination
+// has (pointers, as ListPath's copy of the table does); fn then runs on the
+// caller's goroutine with UPDATEs flowing again, and sees the table as it was
+// at that moment. A consumer that reads the table often would otherwise stall
+// the speaker for the length of its own work. fn must not keep the paths
+// slice: it is reused for the next destination.
 //
 // When ctx ends during the walk, the walk stops and its error is returned: a
 // consumer that syncs from the result must not take a partial table for a
 // complete one.
 func (s *BgpServer) WalkGlobalRib(ctx context.Context, family bgp.RouteFamily, fn func(nlri bgp.AddrPrefixInterface, paths []PathView)) error {
-	return s.mgmtOperation(func() error {
+	var (
+		nlris []bgp.AddrPrefixInterface
+		ends  []uint32 // ends[i]: one past destination i's last path in paths
+		paths []*table.Path
+	)
+	err := s.mgmtOperation(func() error {
 		tbl, ok := s.globalRib.Tables[family]
 		if !ok {
 			return fmt.Errorf("address family: %s not supported", family)
 		}
-		var views []PathView
-		n := 0
-		for _, dst := range tbl.GetDestinations() {
-			if n++; n&0xfff == 0 {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-			}
-			paths := dst.GetAllKnownPathList()
-			if len(paths) == 0 {
+		dsts := tbl.GetDestinations()
+		nlris = make([]bgp.AddrPrefixInterface, 0, len(dsts))
+		ends = make([]uint32, 0, len(dsts))
+		paths = make([]*table.Path, 0, len(dsts))
+		for _, dst := range dsts {
+			known := dst.GetAllKnownPathList()
+			if len(known) == 0 {
 				continue
 			}
-			views = views[:0]
-			for _, p := range paths {
-				views = append(views, pathView(p))
-			}
-			fn(dst.GetNlri(), views)
+			paths = append(paths, known...)
+			nlris = append(nlris, dst.GetNlri())
+			ends = append(ends, uint32(len(paths)))
 		}
 		return nil
 	}, true)
+	if err != nil {
+		return err
+	}
+	var views []PathView
+	start := uint32(0)
+	for i, nlri := range nlris {
+		if i&0xfff == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		views = views[:0]
+		for _, p := range paths[start:ends[i]] {
+			views = append(views, pathView(p))
+		}
+		start = ends[i]
+		fn(nlri, views)
+	}
+	return nil
 }
 
 func pathView(p *table.Path) PathView {

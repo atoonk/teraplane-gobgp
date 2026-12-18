@@ -101,6 +101,20 @@ func TestAdjSelectLookupMatchesFullBuild(t *testing.T) {
 			t.Errorf("%+v: got %v, want %v", l, g, w)
 		}
 	}
+	// Several lookups in one query, sharing covering prefixes: each path
+	// is listed once.
+	for _, a := range []*AdjRib{v4, v4plain} {
+		batch := []*LookupPrefix{{Prefix: "10.1.2.7"}, {Prefix: "10.1.2.9"}, {Prefix: "10.1.2.0/24"},
+			{Prefix: "10.1.2.3/32", LookupOption: LOOKUP_SHORTER}, {Prefix: "192.0.2.1"}}
+		got, err1 := a.Select(bgp.RF_IPv4_UC, false, TableSelectOption{LookupPrefixes: batch})
+		want, err2 := selectAll(a, bgp.RF_IPv4_UC, TableSelectOption{LookupPrefixes: batch})
+		if err1 != nil || err2 != nil {
+			t.Fatal(err1, err2)
+		}
+		if g, w := listing(got), listing(want); fmt.Sprint(g) != fmt.Sprint(w) {
+			t.Errorf("batched lookups: got %v, want %v", g, w)
+		}
+	}
 	// No lookup: the whole family, as before.
 	got, _ := v4.Select(bgp.RF_IPv4_UC, false)
 	want, _ := selectAll(v4, bgp.RF_IPv4_UC)

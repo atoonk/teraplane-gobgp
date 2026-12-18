@@ -356,6 +356,7 @@ func coveringKeys(family bgp.RouteFamily, option []TableSelectOption) (keys []st
 		return nil, false
 	}
 	n := 0
+	seen := map[string]struct{}{} // lookups share covering prefixes: each key once
 	for _, o := range option {
 		for _, l := range o.LookupPrefixes {
 			if l.LookupOption == LOOKUP_LONGER {
@@ -380,7 +381,11 @@ func coveringKeys(family bgp.RouteFamily, option []TableSelectOption) (keys []st
 				} else {
 					nlri = bgp.NewIPv6AddrPrefix(uint8(bits), c.Addr().String())
 				}
-				keys = append(keys, adjKey(nlri))
+				k := adjKey(nlri)
+				if _, dup := seen[k]; !dup {
+					seen[k] = struct{}{}
+					keys = append(keys, k)
+				}
 			}
 			n++
 		}

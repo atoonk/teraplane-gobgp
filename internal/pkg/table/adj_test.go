@@ -172,7 +172,7 @@ func TestLLGRStale(t *testing.T) {
 // walkCount is what Count used to compute: every path of every destination.
 func walkCount(adj *AdjRib, families []bgp.RouteFamily) int {
 	n := 0
-	adj.walk(families, func(_ func(*Path), _ *Path) { n++ })
+	adj.walk(families, func(_ slot, _ *Path) { n++ })
 	return n
 }
 

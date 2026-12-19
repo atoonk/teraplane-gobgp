@@ -71,7 +71,8 @@ func NewAdjRib(logger log.Logger, rfList []bgp.RouteFamily) *AdjRib {
 // fixed-width key (unicast and VPN prefixes) leaves out an identifier of zero,
 // since its length alone says whether one follows. Any other key is the
 // prefix's text, of no fixed width, so it always carries the identifier: else
-// "…:1" with identifier "2345" and "…:12345" with none would be one key.
+// "…:1" with identifier 0x32333435 (four bytes that read as the text "2345")
+// and "…:12345" with none would be one key.
 func adjKey(nlri bgp.AddrPrefixInterface) string {
 	key := (*Table)(nil).tableKey(nlri)
 	if id := nlri.PathIdentifier(); id != 0 || !fixedKey(nlri) {

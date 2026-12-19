@@ -25,6 +25,13 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+// adjDests is the number of destinations a listing of the family shows.
+func adjDests(t *testing.T, adj *AdjRib, family bgp.RouteFamily) int {
+	tbl, err := adj.Select(family, false)
+	assert.NoError(t, err)
+	return len(tbl.destinations)
+}
+
 func TestAddPath(t *testing.T) {
 	pi := &PeerInfo{}
 	attrs := []bgp.PathAttributeInterface{bgp.NewPathAttributeOrigin(0)}
@@ -40,26 +47,24 @@ func TestAddPath(t *testing.T) {
 
 	adj := NewAdjRib(logger, families)
 	adj.Update([]*Path{p1, p2})
-	assert.Equal(t, len(adj.table[family].destinations), 1)
+	assert.Equal(t, adjDests(t, adj, family), 1)
 	assert.Equal(t, adj.Count([]bgp.RouteFamily{family}), 2)
 
 	p3 := NewPath(pi, nlri2, false, attrs, time.Now(), false)
 	adj.Update([]*Path{p3})
 
 	var found *Path
-	for _, d := range adj.table[family].destinations {
-		for _, p := range d.knownPathList {
-			if p.GetNlri().PathIdentifier() == nlri2.PathIdentifier() {
-				found = p
-				break
-			}
+	for _, p := range adj.PathList(families, false) {
+		if p.GetNlri().PathIdentifier() == nlri2.PathIdentifier() {
+			found = p
+			break
 		}
 	}
 	assert.Equal(t, found, p3)
 	adj.Update([]*Path{p3.Clone(true)})
 	assert.Equal(t, adj.Count([]bgp.RouteFamily{family}), 1)
 	adj.Update([]*Path{p1.Clone(true)})
-	assert.Equal(t, 0, len(adj.table[family].destinations))
+	assert.Equal(t, 0, adjDests(t, adj, family))
 }
 
 func TestAddPathAdjOut(t *testing.T) {
@@ -124,7 +129,7 @@ func TestStale(t *testing.T) {
 	droppedPathList := adj.DropStale(families)
 	assert.Equal(t, 2, len(droppedPathList))
 	assert.Equal(t, adj.Count([]bgp.RouteFamily{family}), 1)
-	assert.Equal(t, 1, len(adj.table[family].destinations))
+	assert.Equal(t, 1, adjDests(t, adj, family))
 }
 
 func TestLLGRStale(t *testing.T) {
@@ -161,16 +166,13 @@ func TestLLGRStale(t *testing.T) {
 	assert.Equal(t, 3, len(pathList)) // Does not return aslooped path that is retained in adjrib
 	assert.Equal(t, adj.Count([]bgp.RouteFamily{family}), 2)
 	assert.Equal(t, adj.Accepted([]bgp.RouteFamily{family}), 1)
-	assert.Equal(t, 2, len(adj.table[family].destinations))
+	assert.Equal(t, 2, adjDests(t, adj, family))
 }
 
 // walkCount is what Count used to compute: every path of every destination.
 func walkCount(adj *AdjRib, families []bgp.RouteFamily) int {
 	n := 0
-	adj.walk(families, func(d *Destination) bool {
-		n += len(d.knownPathList)
-		return false
-	})
+	adj.walk(families, func(_ slot, _ *Path) { n++ })
 	return n
 }
 
@@ -252,4 +254,40 @@ func TestCountIsRunningTotal(t *testing.T) {
 	out.UpdateAdjRibOut([]*Path{mk(1, 0, false), mk(2, 0, false), nil, p6})
 	assert.Equal(t, 2, out.Count(v4))
 	assert.Equal(t, walkCount(out, families), out.Count(families))
+}
+
+// A family whose table key has no fixed width cannot tell where the prefix
+// ends and the path identifier begins unless every key carries one: route
+// target 65000:1 with identifier 0x32333435 ("2345") and route target
+// 65000:12345 with none must stay two paths.
+func TestAddPathVariableKeysDoNotCollide(t *testing.T) {
+	pi := &PeerInfo{}
+	attrs := []bgp.PathAttributeInterface{bgp.NewPathAttributeOrigin(0)}
+	rtc := func(local uint32, id uint32) *Path {
+		n := bgp.NewRouteTargetMembershipNLRI(65000, bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65000, local, true))
+		n.SetPathIdentifier(id)
+		return NewPath(pi, n, false, attrs, time.Now(), false)
+	}
+	a, b := rtc(1, 0x32333435), rtc(12345, 0)
+	family := a.GetRouteFamily()
+	families := []bgp.RouteFamily{family}
+
+	adj := NewAdjRib(logger, families)
+	adj.Update([]*Path{a, b})
+	assert.Equal(t, 2, adj.Count(families))
+	assert.Equal(t, 2, len(adj.PathList(families, false)))
+
+	adj.Update([]*Path{a.Clone(true)})
+	assert.Equal(t, 1, adj.Count(families))
+	left := adj.PathList(families, false)
+	if assert.Equal(t, 1, len(left)) {
+		assert.Equal(t, b, left[0])
+	}
+	adj.Update([]*Path{b.Clone(true)})
+	assert.Equal(t, 0, adj.Count(families))
+
+	// The fixed-width keys of the unicast families are unchanged: no
+	// identifier, no suffix.
+	u := bgp.NewIPAddrPrefix(24, "20.20.20.0")
+	assert.Equal(t, (*Table)(nil).tableKey(u), adjKey(u))
 }

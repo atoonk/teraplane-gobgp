@@ -177,15 +177,21 @@ type Destination struct {
 	localIdMap    *Bitmap
 }
 
+// emptyBitmap is shared by every destination made without local path ids (the
+// Adj-RIB listings): nothing allocates an id there, and Calculate, the one
+// place that does, gives the destination its own bitmap first.
+var emptyBitmap = &Bitmap{}
+
 func NewDestination(nlri bgp.AddrPrefixInterface, mapSize int, known ...*Path) *Destination {
 	d := &Destination{
 		routeFamily:   bgp.AfiSafiToRouteFamily(nlri.AFI(), nlri.SAFI()),
 		nlri:          nlri,
 		knownPathList: known,
-		localIdMap:    NewBitmap(mapSize),
+		localIdMap:    emptyBitmap,
 	}
 	// the id zero means id is not allocated yet.
 	if mapSize != 0 {
+		d.localIdMap = NewBitmap(mapSize)
 		d.localIdMap.Flag(0)
 	}
 	return d
@@ -277,6 +283,9 @@ func (dest *Destination) Calculate(logger log.Logger, newPath *Path) *Update {
 		dest.knownPathList = append(dest.knownPathList, newPath)
 	}
 
+	if dest.localIdMap == emptyBitmap {
+		dest.localIdMap = NewBitmap(0)
+	}
 	for _, path := range dest.knownPathList {
 		if path.GetNlri().PathLocalIdentifier() == 0 {
 			id, err := dest.localIdMap.FindandSetZeroBit()

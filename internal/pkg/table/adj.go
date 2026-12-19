@@ -67,17 +67,29 @@ func NewAdjRib(logger log.Logger, rfList []bgp.RouteFamily) *AdjRib {
 	}
 }
 
-// adjKey is the table key of the prefix, followed by the path identifier when
-// there is one.
+// adjKey is the table key of the prefix followed by the path identifier. A
+// fixed-width key (unicast and VPN prefixes) leaves out an identifier of zero,
+// since its length alone says whether one follows. Any other key is the
+// prefix's text, of no fixed width, so it always carries the identifier: else
+// "…:1" with identifier "2345" and "…:12345" with none would be one key.
 func adjKey(nlri bgp.AddrPrefixInterface) string {
 	key := (*Table)(nil).tableKey(nlri)
-	if id := nlri.PathIdentifier(); id != 0 {
+	if id := nlri.PathIdentifier(); id != 0 || !fixedKey(nlri) {
 		b := make([]byte, len(key)+4)
 		copy(b, key)
 		binary.BigEndian.PutUint32(b[len(key):], id)
 		return *(*string)(unsafe.Pointer(&b))
 	}
 	return key
+}
+
+// fixedKey reports whether tableKey gives the prefix a key of fixed width.
+func fixedKey(nlri bgp.AddrPrefixInterface) bool {
+	switch nlri.(type) {
+	case *bgp.IPAddrPrefix, *bgp.IPv6AddrPrefix, *bgp.LabeledVPNIPAddrPrefix, *bgp.LabeledVPNIPv6AddrPrefix:
+		return true
+	}
+	return false
 }
 
 func (adj *AdjRib) Update(pathList []*Path) {

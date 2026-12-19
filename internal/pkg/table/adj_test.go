@@ -255,3 +255,39 @@ func TestCountIsRunningTotal(t *testing.T) {
 	assert.Equal(t, 2, out.Count(v4))
 	assert.Equal(t, walkCount(out, families), out.Count(families))
 }
+
+// A family whose table key has no fixed width cannot tell where the prefix
+// ends and the path identifier begins unless every key carries one: route
+// target 65000:1 with identifier 0x32333435 ("2345") and route target
+// 65000:12345 with none must stay two paths.
+func TestAddPathVariableKeysDoNotCollide(t *testing.T) {
+	pi := &PeerInfo{}
+	attrs := []bgp.PathAttributeInterface{bgp.NewPathAttributeOrigin(0)}
+	rtc := func(local uint32, id uint32) *Path {
+		n := bgp.NewRouteTargetMembershipNLRI(65000, bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65000, local, true))
+		n.SetPathIdentifier(id)
+		return NewPath(pi, n, false, attrs, time.Now(), false)
+	}
+	a, b := rtc(1, 0x32333435), rtc(12345, 0)
+	family := a.GetRouteFamily()
+	families := []bgp.RouteFamily{family}
+
+	adj := NewAdjRib(logger, families)
+	adj.Update([]*Path{a, b})
+	assert.Equal(t, 2, adj.Count(families))
+	assert.Equal(t, 2, len(adj.PathList(families, false)))
+
+	adj.Update([]*Path{a.Clone(true)})
+	assert.Equal(t, 1, adj.Count(families))
+	left := adj.PathList(families, false)
+	if assert.Equal(t, 1, len(left)) {
+		assert.Equal(t, b, left[0])
+	}
+	adj.Update([]*Path{b.Clone(true)})
+	assert.Equal(t, 0, adj.Count(families))
+
+	// The fixed-width keys of the unicast families are unchanged: no
+	// identifier, no suffix.
+	u := bgp.NewIPAddrPrefix(24, "20.20.20.0")
+	assert.Equal(t, (*Table)(nil).tableKey(u), adjKey(u))
+}

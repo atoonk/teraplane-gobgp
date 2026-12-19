@@ -183,3 +183,37 @@ func TestAdjWalkKeepsAddPathArrivalOrder(t *testing.T) {
 		t.Fatalf("after replace and re-send: %s, want [7 3 1 5 9]", got)
 	}
 }
+
+// A family whose paths are all withdrawn starts over: a fresh map (the old
+// one keeps its size) and no arrival order left to keep. Drop takes every
+// path, add-path ones included.
+func TestAdjEmptiedFamilyStartsOver(t *testing.T) {
+	rf := bgp.RF_IPv4_UC
+	adj := NewAdjRib(logger, []bgp.RouteFamily{rf})
+	pi := &PeerInfo{}
+	attrs := []bgp.PathAttributeInterface{bgp.NewPathAttributeOrigin(0)}
+	path := func(id uint32, withdraw bool) *Path {
+		n := bgp.NewIPAddrPrefix(24, "203.0.113.0")
+		n.SetPathIdentifier(id)
+		return NewPath(pi, n, withdraw, attrs, time.Unix(1, 0), false)
+	}
+	adj.Update([]*Path{path(1, false), path(2, false)})
+	before := adj.flat[rf]
+	adj.Update([]*Path{path(1, true), path(2, true)})
+	if adj.seq[rf] != nil {
+		t.Error("an emptied family kept its arrival order")
+	}
+	if fmt.Sprintf("%p", adj.flat[rf]) == fmt.Sprintf("%p", before) {
+		t.Error("an emptied family kept its map")
+	}
+	if adj.Count([]bgp.RouteFamily{rf}) != 0 {
+		t.Errorf("count %d after withdrawing everything", adj.Count([]bgp.RouteFamily{rf}))
+	}
+	adj.Update([]*Path{path(3, false), path(4, false)})
+	if got := len(adj.Drop([]bgp.RouteFamily{rf})); got != 2 {
+		t.Errorf("Drop returned %d paths, want 2", got)
+	}
+	if adj.Count([]bgp.RouteFamily{rf}) != 0 || adj.seq[rf] != nil {
+		t.Error("Drop left paths or order behind")
+	}
+}

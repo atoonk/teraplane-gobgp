@@ -105,6 +105,14 @@ func (adj *AdjRib) Update(pathList []*Path) {
 				if !old.IsRejected() {
 					adj.accepted[rf]--
 				}
+				if len(m) == 0 {
+					// A map keeps its size after its entries are gone: a
+					// peer that sent a full table and withdrew it would
+					// hold the buckets until its session ends. And with
+					// no path left, no arrival order is left to keep.
+					adj.flat[rf] = make(map[string]*Path)
+					delete(adj.seq, rf)
+				}
 			}
 			path.SetDropped(true)
 		} else {
@@ -243,11 +251,24 @@ func (adj *AdjRib) Accepted(rfList []bgp.RouteFamily) int {
 
 func (adj *AdjRib) Drop(rfList []bgp.RouteFamily) []*Path {
 	l := make([]*Path, 0, adj.Count(rfList))
-	adj.walk(rfList, func(_ slot, p *Path) {
-		w := p.Clone(true)
-		w.SetDropped(true)
-		l = append(l, w)
-	})
+	// Every path leaves, so the order they leave in cannot matter: no
+	// arrival-order sort for a family with path identifiers.
+	for _, rf := range rfList {
+		for _, p := range adj.flat[rf] {
+			w := p.Clone(true)
+			w.SetDropped(true)
+			l = append(l, w)
+		}
+		if t, ok := adj.table[rf]; ok {
+			for _, d := range t.destinations {
+				for _, p := range d.knownPathList {
+					w := p.Clone(true)
+					w.SetDropped(true)
+					l = append(l, w)
+				}
+			}
+		}
+	}
 	for _, rf := range rfList {
 		adj.table[rf] = NewTable(adj.logger, rf)
 		adj.flat[rf] = make(map[string]*Path)
@@ -320,7 +341,9 @@ func (adj *AdjRib) Select(family bgp.RouteFamily, accepted bool, option ...Table
 			built.setDestination(d)
 		}
 		// A lookup needs only the paths it can match: building the whole
-		// family for one prefix was a full table of garbage per query.
+		// family for one prefix was a full table of garbage per query. A
+		// query with no lookup (the whole listing) still builds the family:
+		// that is the cost of not keeping it as a Table all the time.
 		// Without path identifiers, an exact, address or shorter lookup can
 		// only match the prefixes covering it: read those keys directly.
 		if keys, ok := coveringKeys(family, option); ok && adj.seq[family] == nil {
@@ -336,7 +359,7 @@ func (adj *AdjRib) Select(family bgp.RouteFamily, accepted bool, option ...Table
 		want, narrowed := lookupFilter(family, option)
 		adj.walk([]bgp.RouteFamily{family}, func(sl slot, p *Path) {
 			if sl.m == nil || (narrowed && !want(p.GetNlri())) {
-				return // the Adj-RIB-Out display table is in t already
+				return // Adj-RIB-Out display entries: copied into built above
 			}
 			d := built.getOrCreateDest(p.GetNlri(), 0)
 			d.knownPathList = append(d.knownPathList, p)
@@ -349,8 +372,9 @@ func (adj *AdjRib) Select(family bgp.RouteFamily, accepted bool, option ...Table
 
 // coveringKeys lists the table keys of every prefix that covers a lookup,
 // the lookup's own length included: all an exact, address or shorter lookup
-// can match. ok is false for a longer lookup, one that cannot be parsed, or a
-// family other than unicast.
+// can match. ok is false when there is no lookup at all, for a longer lookup,
+// one that cannot be parsed or is of the other family, and for a family other
+// than unicast.
 func coveringKeys(family bgp.RouteFamily, option []TableSelectOption) (keys []string, ok bool) {
 	if family != bgp.RF_IPv4_UC && family != bgp.RF_IPv6_UC {
 		return nil, false

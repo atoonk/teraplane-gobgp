@@ -419,7 +419,19 @@ func (s *BgpServer) mgmtOperation(f func() error, checkActive bool) (err error) 
 }
 
 func (s *BgpServer) passConnToPeer(conn net.Conn) {
-	host, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
+	// Teraplane fork: a connection from HostListen has no remote address once
+	// it is closed, which can be before it gets here: the host stack's
+	// connection returns no address once it is no longer connected, where a
+	// kernel socket keeps the one it was accepted with. There is nothing to
+	// hand to a peer then.
+	ra := conn.RemoteAddr()
+	if ra == nil {
+		s.logger.Debug("Accepted connection is already closed",
+			log.Fields{"Topic": "Peer"})
+		conn.Close()
+		return
+	}
+	host, _, _ := net.SplitHostPort(ra.String())
 	ipaddr, _ := net.ResolveIPAddr("ip", host)
 	remoteAddr := ipaddr.String()
 	peer, found := s.neighborMap[remoteAddr]

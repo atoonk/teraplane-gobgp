@@ -351,6 +351,28 @@ func (fsm *fsm) LocalHostPort() (string, uint16) {
 	return hostport(fsm.conn.LocalAddr())
 }
 
+// closeConns closes every connection a canceled FSM still has. It is called
+// once its handler has returned, with the neighbor out of neighborMap: nothing
+// uses these connections or hands it another one, and a neighbor added again
+// has an FSM, and connections, of its own.
+//
+// Teraplane fork: a handler closes its connection when it finds itself
+// canceled, but not when it returned to the next state just before. That state
+// never runs then, and only the connection of an FSM that left ACTIVE was closed
+// here: one that left OPENSENT or OPENCONFIRM stayed open, and the peer kept a
+// session nobody served. A connection waiting in connCh is closed too, next to
+// the one in use. Closing one the handler has closed does nothing.
+func (fsm *fsm) closeConns() {
+	if fsm.conn != nil {
+		fsm.conn.Close()
+		fsm.conn = nil
+	}
+	close(fsm.connCh)
+	for conn := range fsm.connCh {
+		conn.Close()
+	}
+}
+
 func (fsm *fsm) sendNotificationFromErrorMsg(e *bgp.MessageError) (*bgp.BGPMessage, error) {
 	fsm.lock.RLock()
 	established := fsm.h != nil && fsm.h.conn != nil

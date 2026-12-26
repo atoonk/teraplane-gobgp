@@ -162,6 +162,7 @@ func newTCPListener(logger log.Logger, address string, port uint32, bindToDev st
 				select {
 				case ch <- conn:
 				case <-ctx.Done():
+					conn.Close() // Teraplane fork: accepted, but nobody takes it any more
 				}
 			}
 		}()
@@ -233,6 +234,7 @@ func newTCPListener(logger log.Logger, address string, port uint32, bindToDev st
 			select {
 			case ch <- conn:
 			case <-listenerCtx.Done():
+				conn.Close() // Teraplane fork: accepted, but nobody takes it any more
 			}
 		}
 	}()

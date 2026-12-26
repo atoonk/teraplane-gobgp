@@ -181,19 +181,95 @@ func TestRetiredFSMClosesItsConnections(t *testing.T) {
 			retiredSend(t, freshRemote, bgp.NewBGPKeepAliveMessage())
 			waitState(bgp.BGP_FSM_ESTABLISHED)
 
-			closed := func(what string, c net.Conn) {
-				t.Helper()
-				c.SetReadDeadline(time.Now().Add(5 * time.Second))
-				_, err := io.Copy(io.Discard, c)
-				if ne := net.Error(nil); errors.As(err, &ne) && ne.Timeout() {
-					t.Errorf("the deleted neighbor's %s connection is still open", what)
-				}
-			}
 			if tc.state != bgp.BGP_FSM_IDLE {
-				closed("used", usedRemote)
+				retiredWantClosed(t, usedRemote)
 			}
-			closed("pending", pendingRemote)
+			retiredWantClosed(t, pendingRemote)
 			waitState(bgp.BGP_FSM_ESTABLISHED) // still, with the old ones closed
 		})
 	}
+}
+
+// retiredWantClosed wants the server to have closed the connection remote is
+// the peer's end of.
+func retiredWantClosed(t *testing.T, remote net.Conn) {
+	t.Helper()
+	remote.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, err := io.Copy(io.Discard, remote)
+	if ne := net.Error(nil); errors.As(err, &ne) && ne.Timeout() {
+		t.Error("the connection is still open")
+	}
+}
+
+// TestRetiredFSMClosesTheConnectionItDialed: the dial succeeds, and the neighbor
+// is deleted before the FSM has taken the connection.
+func TestRetiredFSMClosesTheConnectionItDialed(t *testing.T) {
+	conn, remote := retiredPair(t)
+	dialing := make(chan struct{})
+	dial := HostDial
+	HostDial = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		close(dialing) // once: the neighbor is deleted during this attempt
+		<-ctx.Done()
+		return conn, nil
+	}
+	defer func() { HostDial = dial }()
+
+	ctx := context.Background()
+	s := runNewServer(t, 65001, "1.1.1.1", -1)
+	defer s.StopBgp(ctx, &api.StopBgpRequest{})
+	if err := s.AddPeer(ctx, &api.AddPeerRequest{Peer: &api.Peer{
+		Conf: &api.PeerConf{NeighborAddress: retiredPeer, PeerAsn: 65002}}}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-dialing:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the server did not connect")
+	}
+	if err := s.DeletePeer(ctx, &api.DeletePeerRequest{Address: retiredPeer}); err != nil {
+		t.Fatal(err)
+	}
+	retiredWantClosed(t, remote)
+}
+
+// tellingListener tells of every connection it has accepted.
+type tellingListener struct {
+	net.Listener
+	accepted chan struct{}
+}
+
+func (l tellingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err == nil {
+		l.accepted <- struct{}{}
+	}
+	return c, err
+}
+
+// TestClosedListenerClosesTheConnectionItHolds: the listener has accepted a
+// connection that the server has no room for yet, and is closed.
+func TestClosedListenerClosesTheConnectionItHolds(t *testing.T) {
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted := make(chan struct{}, 1)
+	listen := HostListen
+	HostListen = func(string, uint32) (net.Listener, error) { return tellingListener{inner, accepted}, nil }
+	defer func() { HostListen = listen }()
+
+	l, err := newTCPListener(nil, "127.0.0.1", 179, "", make(chan net.Conn)) // nobody receives
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, err := net.Dial("tcp", inner.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remote.Close()
+	<-accepted
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	retiredWantClosed(t, remote)
 }

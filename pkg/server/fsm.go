@@ -639,6 +639,11 @@ func (h *fsmHandler) connectLoop(ctx context.Context, wg *sync.WaitGroup) {
 					log.Fields{
 						"Topic": "Peer",
 						"Key":   addr})
+				// Teraplane fork: the dial may have succeeded just before the
+				// cancel, and nobody else knows its connection.
+				if err == nil {
+					conn.Close()
+				}
 				return
 			default:
 			}

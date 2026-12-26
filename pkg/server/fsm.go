@@ -2057,6 +2057,12 @@ func (h *fsmHandler) established(ctx context.Context) (bgp.FSMState, *fsmStateRe
 			// Let it fallback to read/write error or fsmNotificationSent handled above
 			// Reference: https://github.com/osrg/gobgp/issues/2174
 			if !s.Enabled {
+				// Teraplane fork: the sender closes the connection when it has
+				// sent the notification, and that ends the receiver, which is
+				// waited for. A cancel can end the sender before that, so the
+				// cancel closes the connection itself: the receiver would
+				// read on otherwise, and the server wait, until the peer closes.
+				context.AfterFunc(ctx, func() { h.conn.Close() })
 				return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmHoldTimerExpired, m, nil)
 			}
 		case <-h.holdTimerResetCh:

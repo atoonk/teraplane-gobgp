@@ -162,6 +162,7 @@ func newTCPListener(logger log.Logger, address string, port uint32, bindToDev st
 				select {
 				case ch <- conn:
 				case <-ctx.Done():
+					conn.Close() // Teraplane fork: accepted, but nobody takes it any more
 				}
 			}
 		}()
@@ -233,6 +234,7 @@ func newTCPListener(logger log.Logger, address string, port uint32, bindToDev st
 			select {
 			case ch <- conn:
 			case <-listenerCtx.Done():
+				conn.Close() // Teraplane fork: accepted, but nobody takes it any more
 			}
 		}
 	}()
@@ -545,28 +547,7 @@ func (s *BgpServer) Serve() {
 					"Key":   addr,
 					"State": state})
 
-			if state == bgp.BGP_FSM_ACTIVE {
-				var conn net.Conn
-				select {
-				case conn = <-fsm.connCh:
-				default:
-					if fsm.conn != nil {
-						conn = fsm.conn
-						fsm.conn = nil
-					}
-				}
-				if conn != nil {
-					err := conn.Close()
-					if err != nil {
-						s.logger.Error("failed to close existing tcp connection",
-							log.Fields{
-								"Topic": "Peer",
-								"Key":   addr,
-								"State": state})
-					}
-				}
-			}
-			close(fsm.connCh)
+			fsm.closeConns()
 
 			if fsm.state == bgp.BGP_FSM_ESTABLISHED {
 				s.notifyWatcher(watchEventTypePeerState, &watchEventPeer{
